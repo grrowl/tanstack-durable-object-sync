@@ -62,7 +62,7 @@ describe("author-owned schema evolution (ADR-0007)", () => {
       const triggers = Array.from(
         sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='t'"),
       )
-      expect(triggers.length).toBe(3) // one each for insert/update/delete — not 9
+      expect(triggers.length).toBe(4) // one each for insert/update/delete/re-key — not 12
       // And a single write still yields exactly one change row (no duplicate capture).
       sql.exec(`INSERT INTO t(id, v) VALUES ('x', '1')`)
       expect(readChangesSince(sql, 0).length).toBe(1)
