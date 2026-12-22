@@ -32,8 +32,8 @@ describe("ensureTriggers: reconcile capture triggers to the registry (ADR-0008)"
       // Register A + B, then write both: both capture.
       ensureTriggers(sql, [{ table: "a", pk: "id" }, { table: "b", pk: "id" }])
       expect(syncTriggers(sql)).toEqual([
-        "_sync_changes_a_ad", "_sync_changes_a_ai", "_sync_changes_a_au",
-        "_sync_changes_b_ad", "_sync_changes_b_ai", "_sync_changes_b_au",
+        "_sync_changes_a_ad", "_sync_changes_a_ai", "_sync_changes_a_ak", "_sync_changes_a_au",
+        "_sync_changes_b_ad", "_sync_changes_b_ai", "_sync_changes_b_ak", "_sync_changes_b_au",
       ])
       sql.exec("INSERT INTO a(id,v) VALUES('a1','x')")
       sql.exec("INSERT INTO b(id,v) VALUES('b1','x')")
@@ -43,7 +43,7 @@ describe("ensureTriggers: reconcile capture triggers to the registry (ADR-0008)"
       // Re-register A only: B's triggers must be gone, A's intact.
       ensureTriggers(sql, [{ table: "a", pk: "id" }])
       expect(syncTriggers(sql)).toEqual([
-        "_sync_changes_a_ad", "_sync_changes_a_ai", "_sync_changes_a_au",
+        "_sync_changes_a_ad", "_sync_changes_a_ai", "_sync_changes_a_ak", "_sync_changes_a_au",
       ])
 
       // A write to the orphaned table captures NOTHING; a write to A still does.
@@ -89,7 +89,7 @@ describe("ensureTriggers: reconcile capture triggers to the registry (ADR-0008)"
       // The trigger moved with the table: its NAME is still `_sync_changes_b_*`,
       // but it now fires on b2. (Pins the SQLite semantics the reap relies on.)
       expect(syncTriggers(sql)).toEqual([
-        "_sync_changes_b_ad", "_sync_changes_b_ai", "_sync_changes_b_au",
+        "_sync_changes_b_ad", "_sync_changes_b_ai", "_sync_changes_b_ak", "_sync_changes_b_au",
       ])
 
       // Simulate the OLD add-only registerSync: install b2's triggers without
@@ -118,7 +118,7 @@ describe("ensureTriggers: reconcile capture triggers to the registry (ADR-0008)"
       sql.exec(`ALTER TABLE b RENAME TO b2`)
       ensureTriggers(sql, [{ table: "b2", pk: "id" }])
       expect(syncTriggers(sql)).toEqual([
-        "_sync_changes_b2_ad", "_sync_changes_b2_ai", "_sync_changes_b2_au",
+        "_sync_changes_b2_ad", "_sync_changes_b2_ai", "_sync_changes_b2_ak", "_sync_changes_b2_au",
       ])
 
       const seq0 = currentSeq(sql)

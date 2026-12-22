@@ -106,6 +106,10 @@ export interface SyncableOptions<TUser = unknown> {
   /** `PRAGMA case_sensitive_like = ON` — connection-global. Same defaulting rule
    *  as `autoResponse`. */
   caseSensitiveLike?: boolean
+  /** `PRAGMA recursive_triggers = ON` — connection-global. Same defaulting rule
+   *  as `autoResponse`. Without it SQLite fires no delete trigger for a row that
+   *  `INSERT OR REPLACE` takes away, so clients keep that row. */
+  recursiveTriggers?: boolean
   /** Auth hook, same contract as the legacy `parseAttachment`: validate the
    *  upgrade and produce the attachment, or throw a `Response` to reject. */
   parseAttachment?: (req: Request) => TUser | Promise<TUser>
@@ -180,6 +184,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       #path = "/_sync"
       #autoResponse = false
       #caseSensitiveLike = false
+      #recursiveTriggers = false
       #parseAttachmentHook: (req: Request) => TUser | Promise<TUser> = () => undefined as TUser
       /** True when `Base` defines a `fetch` we can delegate non-sync traffic to.
        *  On a bare `DurableObject` this is false and the mixin owns all upgrades. */
@@ -232,8 +237,10 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         this.#hasSuperFetch = typeof (Base.prototype as { fetch?: unknown }).fetch === "function"
         this.#autoResponse = this.#isBareDO
         this.#caseSensitiveLike = this.#isBareDO
+        this.#recursiveTriggers = this.#isBareDO
         if (this.#autoResponse) this.#applyAutoResponse(true)
         if (this.#caseSensitiveLike) this.#applyCaseSensitiveLike(true)
+        if (this.#recursiveTriggers) this.#applyRecursiveTriggers(true)
         // Restore live sockets after a hibernation wake: ONLY our tagged ones, so
         // the broadcaster never touches a socket of the host or the author.
         for (const ws of this.ctx.getWebSockets(SYNC_TAG)) this.#liveWs.add(ws)
@@ -272,6 +279,13 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         this.ctx.storage.sql.exec(`PRAGMA case_sensitive_like = ${on ? "ON" : "OFF"}`)
       }
 
+      #applyRecursiveTriggers(on: boolean): void {
+        // `INSERT OR REPLACE` deletes the row holding a conflicting UNIQUE value,
+        // and SQLite fires that row's AFTER DELETE trigger only with this on.
+        // Connection-scoped, like `case_sensitive_like`.
+        this.ctx.storage.sql.exec(`PRAGMA recursive_triggers = ${on ? "ON" : "OFF"}`)
+      }
+
       #configure(opts: SyncableOptions<TUser>): void {
         if (opts.path !== undefined) this.#path = opts.path
         if (opts.parseAttachment !== undefined) this.#parseAttachmentHook = opts.parseAttachment
@@ -282,6 +296,10 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         if (opts.caseSensitiveLike !== undefined) {
           this.#caseSensitiveLike = opts.caseSensitiveLike
           this.#applyCaseSensitiveLike(opts.caseSensitiveLike)
+        }
+        if (opts.recursiveTriggers !== undefined) {
+          this.#recursiveTriggers = opts.recursiveTriggers
+          this.#applyRecursiveTriggers(opts.recursiveTriggers)
         }
       }
 
