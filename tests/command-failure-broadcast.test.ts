@@ -24,8 +24,9 @@ async function client(room: string) {
 }
 
 describe("a command that writes and then fails", () => {
-  for (const [how, code] of [["throw", "EXECUTE_FAILED"], ["wide", "NON_SERIALIZABLE"]] as const) {
-    it(`reaches every client when it ends with ${code}`, async () => {
+  const ways = [["throw", "EXECUTE_FAILED"], ["wide", "NON_SERIALIZABLE"], ["huge", "NON_SERIALIZABLE"]] as const
+  for (const [how, code] of ways) {
+    it(`reaches every client when it ends with ${code} (${how})`, async () => {
       const room = `cmd-fail-${how}`
       await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
         s.storage.sql.exec("INSERT INTO messages(id, body) VALUES ('a', 'x')")

@@ -102,6 +102,14 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A write runs at most once per `txId`, also across a restart.** A command that
+  awaited when the Durable Object restarted ran a second time when the client
+  sent it again, so it could write its rows twice. A command now reserves its
+  `txId` before it runs. If the object restarts before it settles, the resend is
+  rejected with the new code `OUTCOME_UNKNOWN` and nothing runs. A mutation's
+  receipt is now stored in the same transaction as its writes. A command whose
+  result is too large to store (about 2 MB) is rejected with `NON_SERIALIZABLE`;
+  it used to get no reply.
 - **What a command wrote reaches clients when the command fails.** A command
   that deleted rows and then threw, or returned a result the wire cannot carry,
   was rejected without a broadcast, so connected clients kept the deleted rows.

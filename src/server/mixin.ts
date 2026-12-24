@@ -37,7 +37,7 @@ import {
   setDrainCursor,
 } from "./changes.ts"
 import { Broadcaster } from "./broadcast.ts"
-import { decodeResult, encodeResult, lookupTx, recordTx, type SeenTx, sweepDedup } from "./dedup.ts"
+import { decodeResult, encodeResult, lookupTx, recordTx, reserveTx, type SeenTx, sweepDedup } from "./dedup.ts"
 import {
   compileSchema,
   type CompiledSync,
@@ -810,8 +810,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
 
         // Apply all ops in one synchronous transaction (atomic with the trigger
-        // rows). A handler that returns a Promise is a programming error.
-        let commitSeq: string
+        // rows and the receipt). A handler that returns a Promise is a programming error.
+        let commitSeq!: string
         try {
           this.ctx.storage.transactionSync(() => {
             for (const op of f.ops) {
@@ -826,8 +826,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
                 )
               }
             }
+            commitSeq = String(currentSeq(this.#sql))
+            recordTx(this.#sql, f.txId, true, commitSeq, null, null, null)
           })
-          commitSeq = String(currentSeq(this.#sql))
         } catch (e) {
           // Log full detail server-side; send only a generic message to the client
           // (ADR-0012). SQLite constraint strings, column names, and programming-
@@ -837,7 +838,6 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           return this.#rejectTx(ws, f.txId, "mutation failed", "EXECUTE_FAILED")
         }
 
-        recordTx(this.#sql, f.txId, true, commitSeq, null, null, null)
         // Enqueue deltas for all subscribers, then flush THIS socket before its
         // receipt (C1) so its deltas land first. Other subscribers flush on the
         // coalescer tick.
@@ -892,6 +892,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
         // execute runs arbitrary, often async code, so its errors are sanitized like a
         // mutation's execute — internal detail never leaks.
+        reserveTx(this.#sql, f.txId)
         let result: unknown
         try {
           result = await def.execute({ user, args: f.args, sql: this.#sql, env: this.env })
@@ -900,40 +901,32 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           return this.#rejectTx(ws, f.txId, "command failed", "EXECUTE_FAILED")
         }
 
-        // Serialize the result for dedup replay BEFORE recording success. A
-        // non-serializable result can't be replayed, so record an error rather
-        // than risk re-running the command's side effects on retry.
-        let stored: string | null
+        // The receipt must hold the result, or a resend could not be answered. A
+        // result that cannot be stored is an error, though the command did run.
+        const commitSeq = String(currentSeq(this.#sql))
         try {
-          stored = encodeResult(result)
+          recordTx(this.#sql, f.txId, true, commitSeq, null, null, encodeResult(result))
         } catch (e) {
           return this.#rejectTx(ws, f.txId, `non-serializable command result: ${errorMessage(e)}`, "NON_SERIALIZABLE")
         }
-
-        const commitSeq = String(currentSeq(this.#sql))
-        recordTx(this.#sql, f.txId, true, commitSeq, null, null, stored)
         this.#drainAndBroadcast()
         this.#broadcaster.flushOne(ws)
         this.#send(ws, { t: "committed", txId: f.txId, seq: commitSeq, result })
       }
 
-      /** At most one attempt per txId at a time (ADR-0025). A recorded txId replays
-       *  its receipt. A txId whose attempt is still running (its authorize or a
-       *  command's execute awaits, and the input gate lets this frame in) waits
-       *  for that attempt, then checks again, so it replays the outcome rather
-       *  than running a second time. A txId over the id limit is refused here,
-       *  after the lookup and before it is reserved, so it is neither recorded nor
-       *  left in flight. Otherwise reserve the txId and run. */
+      /** At most one attempt per txId (ADR-0025). A txId whose attempt is still
+       *  running (its authorize or a command's execute awaits, and the input gate
+       *  lets this frame in) waits for that attempt first. Then a recorded txId
+       *  replays its receipt, which for a command the object restarted under is
+       *  OUTCOME_UNKNOWN. A txId over the id limit is refused here, after the
+       *  lookup and before it is reserved, so it is neither recorded nor left in
+       *  flight. Otherwise reserve the txId and run. */
       async #oncePerTx(ws: WebSocket, txId: string, run: () => Promise<void>): Promise<void> {
-        for (;;) {
-          const seen = lookupTx(this.#sql, txId)
-          if (seen) {
-            this.#replayReceipt(ws, txId, seen)
-            return this.#maybeSweepDedup()
-          }
-          const running = this.#inflight.get(txId)
-          if (!running) break
-          await running
+        for (let running; (running = this.#inflight.get(txId)); ) await running
+        const seen = lookupTx(this.#sql, txId)
+        if (seen) {
+          this.#replayReceipt(ws, txId, seen)
+          return this.#maybeSweepDedup()
         }
         if (exceedsBytes(txId, MAX_ID_BYTES)) return this.#refuseTxId(ws, txId)
         let settle!: () => void
