@@ -205,11 +205,24 @@ export class SessionDO extends SyncDurableObject<Env, Claims> {
 > also rejects a `WITHOUT ROWID` table, a column named `rowid` (generated or
 > not), and a column named `__proto__`. It throws, and the whole object fails on
 > every wake, so rename such a column in a migration that runs before
-> `registerSync` (ADR-0007). Evolve
-> freely: the CDC triggers capture only the row key, so `ALTER TABLE ADD COLUMN`
-> flows to clients with no re-wiring, and re-running `registerSync` on the next
-> deploy is idempotent (ADR-0007). A table or command name over 128 bytes fails
-> `registerSync` (ADR-0012).
+> `registerSync` (ADR-0007). A table or command name over 128 bytes fails
+> `registerSync` (ADR-0012). You can call `registerSync` again on every wake.
+
+> [!IMPORTANT]
+> **A migration that changes rows without writing them.** Clients hear about a row
+> when an insert, an update or a delete touches it. `ALTER TABLE` touches no row, so
+> `ADD COLUMN` with a default changes what every existing row looks like, and no
+> client is told. Clients keep the old shape until they reload. After such a change,
+> touch the rows with an update, once, after `registerSync`:
+>
+> ```ts
+> // In the constructor, on the one wake that runs this migration.
+> this.sql.exec("ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+> this.registerSync(chatSchema)
+> this.runSyncedWrite((sql) => sql.exec("UPDATE messages SET pinned = pinned"))
+> ```
+>
+> This sends every row to every connected client.
 
 > [!NOTE]
 > Server-side writes outside the client flow — an agent inserting a row, a
@@ -313,7 +326,9 @@ example on the browser's `online` event, call `transport.connect()`.
 page of a live query, or a write waits, retries included. It does not restart when
 rows arrive. If an eager collection is so large that its first snapshot can take
 longer on a slow network, raise the limit or load it with
-`syncMode: "on-demand"`. Keep `timeoutMs` well below the time the server remembers
+`syncMode: "on-demand"`. The whole snapshot of an eager collection is also held in
+memory until it is complete, in the Durable Object and in the browser, so read a
+very large table on demand. Keep `timeoutMs` well below the time the server remembers
 a write (`dedupRetentionMs`, one hour by default), because a write that is sent
 again after that runs again.
 
@@ -382,8 +397,9 @@ out of time. To deny a user for good, accept the socket and close it with 4403
 ### 4. Server rendering
 
 A server render reads rows from the Durable Object and puts them in the page. The
-browser shows those rows at once, and then loads its own. The page carries rows
-and nothing else, so nothing the render read can make the browser miss a change.
+browser shows those rows at once, and then loads its own. The page carries
+rows and a readiness flag. It carries no position in the change log, so nothing the
+render read can make the browser miss a change.
 
 On the server, make a new `DbClient` and a new `SsrSnapshotTransport` for each
 request. Preload each query the page shows, and put the dehydrated state in the

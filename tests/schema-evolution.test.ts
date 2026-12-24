@@ -1,7 +1,11 @@
-import { env, runInDurableObject } from "cloudflare:test"
+import { createCollection } from "@tanstack/db"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
+import { doCollectionOptions } from "../src/client/do-collection.ts"
+import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { assertSyncCompatible, hydrateRows, initSchema, installTriggers, readChangesSince } from "../src/server/changes.ts"
 import { lookupTx, recordTx } from "../src/server/dedup.ts"
+import type { TestApi } from "./test-worker.ts"
 
 // WHY: ADR-0007 makes the author own schema + migrations and only validates the
 // real table at registerSync. Two promises ride on that and are easy to assert
@@ -114,4 +118,43 @@ describe("author-owned schema evolution (ADR-0007)", () => {
       expect(() => assertSyncCompatible(sql, "n", "id")).toThrow(/TEXT affinity/)
     })
   })
+})
+
+// WHY: README "A migration that changes rows without writing them". ALTER TABLE
+// logs nothing, so the author touches the rows with a synced update. This is that
+// rule, for a client that is connected and one that was away.
+describe("a column added with a default reaches clients through a synced update", () => {
+  for (const away of [false, true]) {
+    it(away ? "to a client that was away" : "to a connected client", async () => {
+      const room = `evolve-touch-${crypto.randomUUID()}`
+      const stub = env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
+      const synced = (statement: string) =>
+        runInDurableObject(stub, (i) =>
+          (i as unknown as { runSyncedWrite: (fn: (sql: SqlStorage) => unknown) => void }).runSyncedWrite((sql) => void sql.exec(statement)),
+        )
+      await synced("INSERT INTO messages(id,body) VALUES('a','1'),('b','2')")
+      let down = false
+      const transport = new WebSocketTransport<TestApi>({
+        url: "unused",
+        reconnectDelay: () => 5,
+        open: async () => {
+          if (down) throw new Error("down")
+          const ws = (await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })).webSocket!
+          ws.accept()
+          return ws as unknown as WebSocketLike
+        },
+      })
+      const messages = createCollection(doCollectionOptions({ transport, table: "messages", getKey: (m) => m.id }))
+      await messages.preload()
+      if (away) {
+        down = true
+        await runInDurableObject(stub, (_i, s) => s.getWebSockets().forEach((ws) => ws.close(1000, "drop")))
+      }
+      await runInDurableObject(stub, (_i, s) => void s.storage.sql.exec("ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"))
+      await synced("UPDATE messages SET pinned = pinned")
+      down = false
+      await expect.poll(() => messages.toArray.map((m) => (m as unknown as { pinned?: number }).pinned)).toEqual([0, 0])
+      transport.close()
+    })
+  }
 })
