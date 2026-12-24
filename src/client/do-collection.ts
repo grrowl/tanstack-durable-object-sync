@@ -10,8 +10,8 @@
 //     by a static `where`) up front. A `where` also preflights writes.
 //   - 'on-demand': sync nothing up front; the collection calls loadSubset as
 //     live queries mount, and unloadSubset when they unmount (ADR-0023). Each
-//     request loads exactly the rows it asks for: identical requests share one
-//     load; a request an existing server subscription already keeps live is a
+//     request loads exactly the rows it asks for: identical requests with no
+//     limit share one load; a request an existing server subscription already keeps live is a
 //     one-shot fetch; any other opens its own subscription. A released
 //     subscription takes the rows only it held with it. Ordering/limit are
 //     applied client-side by IVM over the loaded rows. A write that lands outside
@@ -210,9 +210,9 @@ export function doCollectionOptions(opts: {
       // --- Watches, acquisitions and holds (ADR-0023) --------------------------
       // A WATCH is one live server sub: it keeps a predicate (`where`) live, i.e.
       // every delta for a row it matches arrives on it. An ACQUISITION is one
-      // `loadSubset` request, identified by its where/orderBy/limit: identical
-      // requests share one; a request that an accepted watch already covers is
-      // answered by a one-shot fetch and PINS that watch; any other opens its own
+      // `loadSubset` request: identical requests with no limit share one; a request
+      // that an accepted watch already covers is answered by a one-shot fetch and
+      // PINS that watch; any other opens its own
       // watch, whose snapshot is shaped by the request. HOLDS record which
       // watches keep each row live. Every sub on the socket gets a frame for
       // every changed key (ADR-0002 C4): the row if it matches, else a synthetic
@@ -259,7 +259,7 @@ export function doCollectionOptions(opts: {
       // that failed or was truncated.
       const outstanding = new WeakMap<object, Array<Acquisition>>()
       const holders = new Map<string, Set<Watch>>()
-      const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null, o.limit ?? null])
+      const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null])
 
       const hold = (key: string, w: Watch): void => {
         let hs = holders.get(key)
@@ -502,7 +502,10 @@ export function doCollectionOptions(opts: {
         if (o.offset) {
           return Promise.reject(new Error(`on-demand '${table}': a subset request with offset ${o.offset} and no cursor is unsupported`))
         }
-        const key = requestKey(o)
+        // A load with no limit stays true: the watch it is on brings every change of
+        // its rows. A window does not: when a row leaves it, the row that takes its
+        // place has not changed, so core asks again, and the answer must be read now.
+        const key = o.limit == null ? requestKey(o) : `window#${++subSeq}`
         const owned = outstanding.get(core) ?? []
         outstanding.set(core, owned)
         const existing = acquisitions.get(key)

@@ -198,6 +198,11 @@ While pre-1.0, the public API may change between 0.x releases.
   rows. An on-demand query mounted later could show a row that was deleted after
   the render. A page that arrived late could bring back deleted rows. A column added
   after the render never reached the browser.
+- **A limited on-demand query keeps the right rows after a change.** When a row
+  moved out of the window, e.g. by an update of the column in its `orderBy`, the
+  query could keep that row and miss the one that took its place, with no error.
+  Each request with a limit now reads its rows again. Two queries with the same
+  limit still share one subscription, and the second one reads its own page.
 - **`reload()` no longer brings back a deleted row.** This happened when the row
   arrived while a local write was in flight and was deleted before the reload. A
   snapshot now replaces all rows of an eager collection in one commit.

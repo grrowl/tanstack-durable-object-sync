@@ -730,8 +730,8 @@ describe("codex diff review: pinned fixes", () => {
     const h = harness([{ id: "cold", body: "x" }])
     await h.res.loadSubset({ where: eqBody("x"), limit: 1 }) // the watch
     const ac = new AbortController()
-    const a = { where: eqBody("x"), limit: 10, signal: ac.signal }
-    const b = { where: eqBody("x"), limit: 10 }
+    const a = { where: eqBody("x"), signal: ac.signal }
+    const b = { where: eqBody("x") }
     const pa = h.res.loadSubset(a)
     const pb = h.res.loadSubset(b) // identical request: shares a's fetch
     ac.abort()

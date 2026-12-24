@@ -67,7 +67,7 @@ rows, plus any rows tied at the page boundary. Scrolling loads older pages. See
 ## How it works
 
 Each subset request loads exactly the rows it asks for. Queries with identical
-subset requests share one load. When a subscription on the Durable Object already
+subset requests and no limit share one load. When a subscription on the Durable Object already
 keeps a request's rows current, for example the same filter with a different
 order or limit, the request is a one-off read. Any other request opens its own
 subscription, with a bounded first snapshot when it has a limit. The Durable
