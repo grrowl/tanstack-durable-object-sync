@@ -42,8 +42,8 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 9. A row's id has been chosen by the client, so the optimistic row and the confirmed row are the same row.
 10. A write has run at most once for its `txId` in one log. A write that was in flight when the socket
     dropped was sent again on the next socket to the same log and settled once. A write whose outcome
-    could not be known (the log changed, or the object restarted in the middle of a command) has ended
-    with an error that says so, and has not run again.
+    could not be known (the log changed, the object restarted in the middle of a command, no receipt
+    came in time, or the transport ended) has ended with an error that says so, and has not run again.
 11. Whatever a command wrote before it returned or threw has reached clients. A command is not
     all-or-nothing; a mutation is. Effects outside the object are the command author's to make safe.
 12. A write made outside a handler through `runSyncedWrite` has reached clients like any other.
@@ -52,8 +52,9 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 
 13. Every socket has begun with a hello. A peer that speaks another version has been refused at once,
     with an error, before any read or write.
-14. An unexpected drop has been retried with backoff. A denial from the server, or `close()`, has ended
-    the transport for good. When a transport ended, every pending read and write settled with an error.
+14. An unexpected drop has been retried with backoff while any read or write was pending. A denial from
+    the server, or `close()`, has ended the transport for good. When a transport ended, every pending
+    read and write settled with an error.
 15. A quiet object has run no timers, so it has hibernated.
 
 ## Server render

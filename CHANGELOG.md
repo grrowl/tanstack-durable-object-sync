@@ -12,9 +12,10 @@ While pre-1.0, the public API may change between 0.x releases.
 
 - **BREAKING: every socket begins with a hello, and both ends must be upgraded
   together.** The client and the server exchange their protocol version before
-  any read or write. A server closes a socket of an older release with 4400 on
-  its first frame. An older client stops there, so the page must be reloaded with
-  the new bundle. A client of this release never gets a hello from an older
+  any read or write. A server closes a socket whose first frame is not a hello of
+  its version with 4400. An older client stops there, so the page must be reloaded
+  with the new bundle. A socket that stayed open across the deploy is closed when
+  the object wakes, so its client reconnects and meets the same answer. A client of this release never gets a hello from an older
   server, and its reads and writes fail at the time limit. If you speak the
   protocol yourself, send `{ t: "hello", v: 1 }` and wait for the answer.
 - **BREAKING: a read the server cannot serve fails.** An unknown collection, a
@@ -35,10 +36,17 @@ While pre-1.0, the public API may change between 0.x releases.
 - **BREAKING: a transport that ended stays ended.** After `close()`, a denial
   (a 4000 to 4999 close) or a `reconnectDelay` that returned `null`, `connect()`
   and later writes used to revive the transport. They now reject with
-  `TransportClosedError`. Build a new transport and new collections. When a
+  `TransportClosedError`. Build a new transport and new collections. A 4000 to
+  4999 close ends the transport before a `reconnectDelay` function is asked, and
+  `defaultReconnectDelay` no longer looks at close codes. When a
   transport ends, every pending read and write settles, and collections that
   showed rows keep them with `health.hasErrors` set. Before, a denied first load
   waited for ever and a denied live collection showed no sign of it.
+- **A collection cannot look healthy while the server never catches it up.** Once
+  the server can be reached again after a drop, a live collection that has not
+  caught up within `timeoutMs` keeps its rows and gets `health.hasErrors`. It used
+  to retry for ever with no sign. While the server cannot be reached, it waits as
+  long as `reconnectDelay` says, as before.
 - **A first load waits out a short outage.** A failed first dial used to fail the
   collection at once, although the transport kept retrying. An on-demand
   collection is ready without a connection, and each of its queries waits for its
@@ -145,6 +153,9 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **Deleting an object's storage reconnects its clients.** After
+  `storage.deleteAll()` a connected client kept the rows of the old storage and
+  got no changes. The object now closes such sockets when it wakes.
 - **A write is never sent again to a recreated object.** If the storage of a
   Durable Object was replaced while a write was in flight, the client sent the
   write to the new storage, where nothing remembered it. An old "clear the room"

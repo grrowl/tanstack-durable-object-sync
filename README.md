@@ -301,10 +301,17 @@ example on the browser's `online` event, call `transport.connect()`.
 page of a live query, or a write waits, retries included. It does not restart when
 rows arrive. If an eager collection is so large that its first snapshot can take
 longer on a slow network, raise the limit or load it with
-`syncMode: "on-demand"`.
+`syncMode: "on-demand"`. Keep `timeoutMs` well below the time the server remembers
+a write (`dedupRetentionMs`, one hour by default), because a write that is sent
+again after that runs again.
 
-**The end.** `close()`, a close code from 4000 to 4999, or a `reconnectDelay`
-function that returns `null` ends the transport for good. Everything pending
+The same limit bounds the catch-up after a lost connection. It starts when the
+server can be reached again. While it cannot, your collections keep their rows and
+the transport keeps trying.
+
+**The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`
+says), or a `reconnectDelay` function that returns `null` ends the transport for
+good. Everything pending
 settles with an error, and so does every later read and write. `onClosed(code,
 reason)` tells you when it was not your own `close()`. Build a new transport, and
 new collections on it, to connect again. Do the same when the user changes: one
@@ -316,7 +323,7 @@ What your code sees:
 | Error | Meaning |
 | --- | --- |
 | `MutationRejectedError` | The server said no. The write did not apply, or a command failed. `code` says why. |
-| `ConnectionLostError` | A write was sent and its outcome is unknown: no receipt came in time, the object restarted while a command ran, or its storage was replaced. Look at the rows before you try again. |
+| `ConnectionLostError` | A write was sent and its outcome is unknown: no receipt came in time, the object restarted while a command ran, or its storage was replaced. The write may still land. An absent row does not prove that it failed, and trying again makes a new write. |
 | `ReadRejectedError` | The server could not serve a read. `code` is `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`, `LIMIT` or `INTERNAL`. The detail is in the Durable Object's log. |
 | `TransportClosedError` | The transport has ended. `cause` holds the reason. |
 
