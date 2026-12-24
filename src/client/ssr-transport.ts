@@ -16,7 +16,7 @@
 
 import { decode, encode } from "../wire/codec.ts"
 import type { ClientFrame, ReadErrorCode } from "../wire/frames.ts"
-import { ReadRejectedError, type SubHandler, type Transport } from "./transport.ts"
+import { type PageOptions, ReadRejectedError, type SubHandler, type Transport } from "./transport.ts"
 
 /** TanStack's expression IR arrives as class instances (Func/Ref/Value), which
  *  structured clone — and therefore DO RPC — rejects. The wire tagged-value
@@ -61,7 +61,7 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
       .catch((e) => handler.onError(e))
   }
 
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, { askedAt = Date.now() }: PageOptions = {}): Promise<Array<unknown>> {
     const { collection, where, cursor, orderBy, limit } = frame
     const { timeoutMs = 10_000 } = this.opts
     let timer: ReturnType<typeof setTimeout> | undefined

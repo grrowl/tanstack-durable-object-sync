@@ -16,7 +16,7 @@ export {
   TransportClosedError,
   WebSocketTransport,
 } from "./transport.ts"
-export type { ReconnectDelayFn, RowChange, SubHandler, Transport, TransportOptions, WebSocketLike } from "./transport.ts"
+export type { PageOptions, ReconnectDelayFn, RowChange, SubHandler, Transport, TransportOptions, WebSocketLike } from "./transport.ts"
 export { doCollectionOptions, WriteOutsideSubError } from "./do-collection.ts"
 export type { CollectionName, DoApiCollectionOptions, RowOf } from "./do-collection.ts"
 // SSR (@tanstack/db DbClient dehydrate/hydrate; ADR-0011). Create one

@@ -452,7 +452,7 @@ describe("more ownership edges", () => {
 })
 
 describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
-  type Opts = { where?: unknown; orderBy?: unknown; limit?: number; offset?: number; cursor?: unknown; signal?: AbortSignal }
+  type Opts = { where?: unknown; orderBy?: unknown; limit?: number; offset?: number; cursor?: unknown; signal?: AbortSignal; subscription?: object }
   type OnDemand = { loadSubset: (o: Opts) => true | Promise<void>; unloadSubset: (o: Opts) => void; cleanup: () => void }
   const eqBody = (v: string): unknown => ({ type: "func", name: "eq", args: [{ type: "ref", path: ["body"] }, { type: "val", value: v }] })
   const deepFreeze = <T>(o: T): T => {
@@ -466,6 +466,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     const subs: Array<string> = []
     const unsubs: Array<string> = []
     const fetches: Array<unknown> = []
+    const waits: Array<boolean> = []
     const handlers = new Map<string, SubHandler>()
     const rows = new Map<string, unknown>()
     let truncates = 0
@@ -480,8 +481,9 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
       unsubscribe: (subId: string) => unsubs.push(subId),
       // A covered fetch is issued only once its watch is accepted (a microtask
       // later), so a release may come first: then the next fetch answers at once.
-      fetch: (f: unknown) => {
+      fetch: (f: unknown, o: { patient?: boolean }) => {
         fetches.push(f)
+        waits.push(o.patient === true)
         return new Promise<Array<unknown>>((res) => {
           if (released) {
             released = false
@@ -512,7 +514,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
       if (r) r()
       else released = true
     }
-    return { subs, unsubs, fetches, handlers, rows, res, truncates: () => truncates, releaseFetch: release }
+    return { subs, unsubs, fetches, waits, handlers, rows, res, truncates: () => truncates, releaseFetch: release }
   }
 
   it("request data is never mutated (LoadSubsetOptions are immutable)", async () => {
@@ -576,6 +578,37 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     await q
     expect(h.fetches).toHaveLength(2)
     expect(h.rows.has("late")).toBe(false)
+  })
+
+  it("a first load does not wait on the page of a query that shows rows, and shares it once it is there", async () => {
+    // That page waits through any outage, and a first result has a limit on the clock.
+    const h = harness([{ id: "a", body: "x" }])
+    const [shown, fresh, later] = [{}, {}, {}] // core's subscriptions, one per query
+    await h.res.loadSubset({ where: eqBody("x"), limit: 1, subscription: shown })
+    await sleep(5)
+    const all = { where: eqBody("x") }
+    const refill = h.res.loadSubset({ ...all, subscription: shown })
+    await sleep(0)
+    expect(h.waits).toEqual([true])
+    h.releaseFetch()
+    await refill
+    void h.res.loadSubset({ ...all, limit: 9, subscription: shown })
+    await sleep(0)
+    expect(h.waits).toEqual([true, true])
+
+    const h2 = harness([{ id: "a", body: "x" }])
+    await h2.res.loadSubset({ where: eqBody("x"), limit: 1, subscription: shown })
+    await sleep(5)
+    const pending = h2.res.loadSubset({ ...all, subscription: shown })
+    await sleep(0)
+    const first = h2.res.loadSubset({ ...all, subscription: fresh })
+    await sleep(0)
+    expect(h2.waits).toEqual([true, false]) // a page of its own
+    h2.releaseFetch()
+    await first
+    void pending
+    await h.res.loadSubset({ ...all, subscription: later })
+    expect(h.fetches).toHaveLength(2) // the first harness: loaded, so shared
   })
 
   it("an offset without a cursor is rejected loudly, not answered with the wrong page", async () => {

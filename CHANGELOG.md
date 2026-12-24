@@ -49,8 +49,8 @@ Before 1.0, the public API changed between 0.x releases.
   5 seconds, and the first load of a collection could wait for ever. The limit counts from
   the moment the read or write was asked for, retries included. Raise it for a large
   eager collection, or use `syncMode: "on-demand"`. Reads of a server render have the same
-  limit. The catch-up of a live collection after a drop, and a page of a live query, are
-  the exception: their limit counts only the time with a connection open.
+  limit. The catch-up of a live collection after a drop, and the next rows of a list that
+  already shows some, are the exception: their limit counts only the time with a connection open.
 - **A transport that ended stays ended.** After `close()`, a 4000 to 4999 close or a
   `reconnectDelay` that returned `null`, `connect()` and later reads and writes reject with
   `TransportClosedError`. They used to revive it. A 4000 to 4999 close ends the transport

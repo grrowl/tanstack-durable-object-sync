@@ -116,12 +116,13 @@ describe("against a real object", () => {
         ;(instance as unknown as { drainAndBroadcast(): void }).drainAndBroadcast()
       })
     await write("INSERT INTO messages(id,body) VALUES " + [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `('m${n}','0${n}')`).join())
-    const link = { down: false, pages: true, lostPages: 0, answers: Infinity }
+    const link = { down: false, pages: true, lostPages: 0, answers: Infinity, dials: 0 }
     const t = new WebSocketTransport<TestApi>({
       url: "unused",
       timeoutMs: LIMIT,
       reconnectDelay: () => 5,
       open: async () => {
+        link.dials++
         if (link.down) throw new Error("offline")
         const ws = (await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })).webSocket!
         ws.accept()
@@ -152,7 +153,7 @@ describe("against a real object", () => {
       link.answers = Infinity
       link.down = false
     }
-    return { t, rows, write, link, cut, restore }
+    return { t, stub, rows, write, link, cut, restore }
   }
   type Board = Awaited<ReturnType<typeof board>>
   const first = (b: Board, limit: number, from = "00") =>
@@ -222,6 +223,7 @@ describe("against a real object", () => {
     const b = await board()
     const list = first(b, 3)
     await list.preload()
+    await sleep(20) // a click comes after the list has shown
     b.link.pages = false
     // A window move that fails would freeze the list in core until the next move, also
     // after everything has loaded again. So it must not fail for this.
@@ -269,5 +271,51 @@ describe("against a real object", () => {
     b.restore()
     await healed(b, list, "02,03,04")
     b.t.close()
+  })
+
+  // A list that shows its rows can wait for the next ones. A query with nothing to show
+  // yet cannot: its app would show a spinner for as long as the outage lasts, and no
+  // error. Another list's subscription may answer its reads, and it may need more than one.
+  describe("a query's first result has a time limit on the clock, also with no connection", () => {
+    /** How the first load of `q` ends, or "pending". */
+    const outcome = (q: { preload: () => Promise<void> }): (() => string) => {
+      let state = "pending"
+      q.preload().then(() => (state = "loaded"), (e: Error) => (state = e.message))
+      return () => state
+    }
+    const last = (b: Board, limit: number) =>
+      createLiveQueryCollection((q) => q.from({ m: b.rows }).where(({ m }) => gt(m.body, "00")).orderBy(({ m }) => m.body, { ...sort, direction: "desc" }).limit(limit))
+
+    it("a cut between its snapshot and its next page", async () => {
+      const b = await board()
+      b.link.pages = false
+      const list = first(b, 3)
+      const state = outcome(list)
+      await expect.poll(() => b.link.lostPages).toBeGreaterThan(0)
+      await b.cut()
+      await expect.poll(state, { timeout: LIMIT * 2 }).toMatch(/no answer within 400 ms/)
+      await list.cleanup()
+      b.restore()
+      const again = first(b, 3)
+      await again.preload()
+      expect(shown(again)).toBe("01,02,03")
+      b.t.close()
+    })
+
+    it("mounted offline, beside a loaded list whose subscription covers it", async () => {
+      const b = await board()
+      const list = first(b, 3)
+      await list.preload()
+      await b.cut()
+      const state = outcome(last(b, 2))
+      await expect.poll(state, { timeout: LIMIT * 2 }).toMatch(/no answer within 400 ms/)
+      expect(shown(list)).toBe("01,02,03") // the other one is still fine
+      expect(list.health.hasErrors).toBe(false)
+      b.restore()
+      const again = last(b, 2)
+      await again.preload()
+      expect(shown(again)).toBe("09,08")
+      b.t.close()
+    })
   })
 })

@@ -19,8 +19,9 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 ## Reads
 
 1. Every read has ended: with its rows, with an error, or by release from its owner. No read has waited
-   without a time limit, on the socket or in a server render. For a page and for a catch-up the limit
-   has counted only time with a connection open.
+   without a time limit, on the socket or in a server render. For a catch-up, and for the next rows of
+   a list that already shows some, the limit has counted only time with a connection open. A first
+   result has had its limit on the clock.
 2. An unbounded subscription whose snapshot or catch-up completed has held its matching rows, as of its
    token, and no others. A limited query has shown its window. Rows were applied in one step, or not at all.
 3. Every change to a synced table has been logged, whatever statement made it (insert, update, delete, a

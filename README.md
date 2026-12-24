@@ -504,8 +504,8 @@ background tab or on a sleeping phone, so an error can come later than the limit
 The server remembers each write for `dedupRetentionMs`, one hour by default. "At most
 once" holds for that long, so keep `timeoutMs` well below it.
 
-The same limit bounds the catch-up after a lost connection, and a page: the rows a
-live query asks for when it already has a subscription, e.g. for "load older". For
+The same limit bounds the catch-up after a lost connection, and the next rows of a list
+that already shows some, e.g. for "load older". For
 these it counts only the time with a connection open, and at least a tenth of the limit
 for each connection that drops before the answer is complete. While there is none, your
 collections keep their rows and the transport keeps trying. A "load older" made offline

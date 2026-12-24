@@ -55,6 +55,15 @@ export interface SubHandler {
   onError(error: Error): void
 }
 
+/** How long a page may wait. */
+export interface PageOptions {
+  /** When its reader asked, if it first waited for something else. Default: now. */
+  askedAt?: number
+  /** Its reader already shows rows, so its time limit stands still while no socket is
+   *  open. Without this the limit is on the clock, as for a first read. */
+  patient?: boolean
+}
+
 /** The transport surface `doCollectionOptions` consumes — structural, so the
  *  WebSocket transport and the SSR snapshot transport are interchangeable
  *  (ADR-0011 D2). Generic + branded on `Api` so row/table typing survives the
@@ -76,9 +85,8 @@ export interface Transport<Api = unknown> {
   ): void
   unsubscribe(subId: string): void
   sendMut(frame: Extract<ClientFrame, { t: "mut" }>): Promise<{ result?: unknown }>
-  /** One page of rows. Its time limit counts from `askedAt` (default: now), so a
-   *  request that first waited for something else has one limit in all. */
-  fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt?: number): Promise<Array<unknown>>
+  /** One page of rows. */
+  fetch(frame: Extract<ClientFrame, { t: "fetch" }>, opts?: PageOptions): Promise<Array<unknown>>
   close(): void
 }
 
@@ -189,8 +197,8 @@ export interface TransportOptions {
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
   /** The time limit in ms for a dial with its hello, a first read, a page and a
    *  write. Each counts from the moment it was asked for, retries included, and
-   *  is never restarted. For a page and for the catch-up after a drop it counts only
-   *  time with a socket open, at least a tenth of the limit for each socket.
+   *  is never restarted. For the next page of a list that shows rows, and for the
+   *  catch-up after a drop, it counts only time with a socket open, at least a tenth of the limit for each socket.
    *  Default 10 000. Raise it for a large eager collection. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
@@ -206,8 +214,8 @@ export interface TransportOptions {
   onClosed?: (code: number | undefined, reason: string | undefined) => void
 }
 
-/** A read that lasts through an outage: its time limit stands still while no socket is
- *  open. */
+/** A read with a time limit. That of a list which already shows rows stands still while
+ *  no socket is open. */
 interface Limited {
   timer: ReturnType<typeof setTimeout> | null
   /** When `timer` began, and what is left of the limit in ms. Null for a first read,
@@ -597,10 +605,10 @@ export class WebSocketTransport<Api = unknown> {
   }
 
   /** Run the time limit of a read, unless it is running already. */
-  private startLimit(read: Limited): void {
+  private startLimit(read: Limited, ms = read.left ?? this.timeoutMs): void {
     if (read.timer !== null) return
     read.since = performance.now()
-    read.timer = setTimeout(read.expire, read.left ?? this.timeoutMs)
+    read.timer = setTimeout(read.expire, ms)
   }
 
   private expireSub(subId: string, sub: Subscription): void {
@@ -684,7 +692,7 @@ export class WebSocketTransport<Api = unknown> {
   ) as CallProxy<Api>
 
   /** One-shot page fetch; resolves with the page's rows. No live subscription. */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, { askedAt = Date.now(), patient }: PageOptions = {}): Promise<Array<unknown>> {
     if (this.ended) throw this.ended
     const id = frame.fetchId
     if (this.pages.has(id)) throw new Error(`fetchId already in flight: ${id}`)
@@ -697,8 +705,10 @@ export class WebSocketTransport<Api = unknown> {
         this.lost(error) // as for a catch-up: whoever asks next needs another socket
         reject(error)
       }
-      const page = { frame: encoded, resolve, reject, timer: null, since: 0, left: askedAt + this.timeoutMs - Date.now(), expire }
+      const wait = askedAt + this.timeoutMs - Date.now()
+      const page: Page = { frame: encoded, resolve, reject, timer: null, since: 0, left: patient ? wait : null, expire }
       this.pages.set(id, page)
+      if (!patient) this.startLimit(page, wait)
       if (this.ws) this.sendPage(page)
       else void this.dial()
     })

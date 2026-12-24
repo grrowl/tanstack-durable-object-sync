@@ -84,6 +84,8 @@ interface LoadSubsetOptions {
   offset?: number
   cursor?: { whereFrom: unknown; whereCurrent: unknown }
   signal?: AbortSignal
+  /** The subscription of the query that asks. */
+  subscription?: object
 }
 
 /** True when the server can read `o` exactly as asked: its own compiler accepts it.
@@ -241,6 +243,9 @@ export function doCollectionOptions(opts: {
         ready: Promise<void>
         watch: Watch | null
         released: boolean
+        /** Whether its page waits for the connection as long as it takes, for a query that
+         *  shows rows. Null once it has loaded. */
+        patient: boolean | null
         /** Resolve the load without rows: a truncate or a release overtook it. */
         settle: () => void
         /** Reject the load and evict it, so fresh demand tries again. */
@@ -254,6 +259,14 @@ export function doCollectionOptions(opts: {
       // that failed or was truncated.
       const outstanding = new WeakMap<object, Array<Acquisition>>()
       const holders = new Map<string, Set<Watch>>()
+      // The queries that show a result, and how many loads the others wait for. A first
+      // result can take more than one: core asks for the next as soon as one is in.
+      const showing = new WeakSet<object>()
+      const loading = new WeakMap<object, number>()
+      const settled = (query: object, ok: boolean): void => {
+        loading.set(query, loading.get(query)! - 1)
+        if (ok) setTimeout(() => loading.get(query) === 0 && showing.add(query))
+      }
       const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null])
 
       const hold = (key: string, w: Watch): void => {
@@ -382,7 +395,7 @@ export function doCollectionOptions(opts: {
         if (cancelled() || !watches.has(w)) return
         const page = await transport.fetch(
           { t: "fetch", fetchId: `${table}#fetch#${++subSeq}`, collection: table, where: o.where, cursor: o.cursor, orderBy: o.orderBy, limit: o.limit },
-          askedAt,
+          { askedAt, patient: o.subscription && showing.has(o.subscription) },
         )
         if (cancelled() || !watches.has(w)) return
         await holdRows(page, w)
@@ -467,7 +480,7 @@ export function doCollectionOptions(opts: {
         const { whereFrom, whereCurrent } = o.cursor!
         const asked = { where, cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit }
         const page = where === o.where && serverCanRead(asked) ? asked : { where }
-        await loadPage(cover, page, () => o.signal?.aborted === true)
+        await loadPage(cover, { ...page, subscription: o.subscription }, () => o.signal?.aborted === true)
       }
 
       /** The request as it is sent (ADR-0023 amendment 2026-11-17): one the
@@ -480,7 +493,7 @@ export function doCollectionOptions(opts: {
        *  the same request. */
       const sendable = (o: LoadSubsetOptions): LoadSubsetOptions => {
         if (serverCanRead(o)) return o
-        return { where: readableWhere(o.where), signal: o.signal }
+        return { where: readableWhere(o.where), signal: o.signal, subscription: o.subscription }
       }
 
       /** Give up an acquisition: its place in the map and its pin. */
@@ -491,7 +504,17 @@ export function doCollectionOptions(opts: {
         if (acq.watch) unpin(acq.watch)
       }
 
-      const loadSubset = (core: LoadSubsetOptions): true | Promise<void> => {
+      const loadSubset = (core: LoadSubsetOptions): Promise<void> => {
+        const load = acquire(core)
+        const query = core.subscription
+        if (query && !showing.has(query)) {
+          loading.set(query, (loading.get(query) ?? 0) + 1)
+          load.then(() => settled(query, true), () => settled(query, false))
+        }
+        return load
+      }
+
+      const acquire = (core: LoadSubsetOptions): Promise<void> => {
         if (!alive) return Promise.reject(new Error(`on-demand '${table}': this sync run has ended`))
         if (core.cursor) return loadMore(core)
         // `outstanding` is by the object core passed, which it releases with;
@@ -506,15 +529,18 @@ export function doCollectionOptions(opts: {
         // A load with no limit stays true: the watch it is on brings every change of
         // its rows. A window does not: when a row leaves it, the row that takes its
         // place has not changed, so core asks again, and the answer must be read now.
-        const key = o.limit == null ? requestKey(o) : `window#${++subSeq}`
+        let key = o.limit == null ? requestKey(o) : ""
         const owned = outstanding.get(core) ?? []
         outstanding.set(core, owned)
         const existing = acquisitions.get(key)
-        if (existing) {
+        // A first load must not wait as long as a list that shows rows can.
+        const patient = o.subscription !== undefined && showing.has(o.subscription)
+        if (existing && (existing.patient === null || existing.patient === patient)) {
           existing.refs++
           owned.push(existing)
           return existing.ready
         }
+        if (!key || existing) key = `own#${++subSeq}`
         let resolve!: () => void
         let reject!: (e: unknown) => void
         const ready = new Promise<void>((res, rej) => {
@@ -525,7 +551,8 @@ export function doCollectionOptions(opts: {
           release(acq)
           reject(e)
         }
-        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, settle: resolve, fail }
+        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, patient, settle: resolve, fail }
+        ready.then(() => (acq.patient = null), () => {})
         acquisitions.set(key, acq)
         owned.push(acq)
         // An error or a rejected receipt rejects THIS load (core surfaces it per

@@ -461,7 +461,7 @@ describe("one failure path", () => {
     const { open } = t as unknown as { open: () => WebSocketLike }
     Object.assign(t, { open: () => (down ? Promise.reject(new Error("offline")) : open()) })
     t.subscribe("a", "messages", reader().handler)
-    const read = t.fetch(page("p"))
+    const read = t.fetch(page("p"), { patient: true })
     await t.connect()
     sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "1" })
     down = true
@@ -482,7 +482,7 @@ describe("one failure path", () => {
         prepare: (f) => (f.onSend = (x) => void (x.t === "hello" ? queueMicrotask(() => f.hello()) : drops && queueMicrotask(() => f.drop(1006)))),
       })
       const start = Date.now()
-      expect((await caught(t.fetch(page("p")))).message).toMatch(/no answer within 100 ms/)
+      expect((await caught(t.fetch(page("p"), { patient: true }))).message).toMatch(/no answer within 100 ms/)
       expect(Date.now() - start).toBeLessThan(1000)
       expect(sockets.length).toBeLessThanOrEqual(drops ? 11 : 1)
       t.close()
