@@ -26,7 +26,7 @@ function LiveQueryPage() {
   const todos = useDbClient().collection(todosCollection)
   const [hydrated, setHydrated] = React.useState(false)
   const [text, setText] = React.useState("")
-  const { data, isReady } = useLiveQuery({
+  const { data, isReady, isSyncError } = useLiveQuery({
     query: (q) => q.from({ t: todosCollection }).orderBy(({ t }) => t.id, "asc"),
   })
 
@@ -48,10 +48,13 @@ function LiveQueryPage() {
         {" · "}
         {/* The server's snapshot is "ready" too; gate on hydration so the first
             client render matches the server HTML ("catching up"). */}
-        <span data-testid="ready-state">{hydrated && isReady ? "live" : "catching up"}</span>
+        <span data-testid="ready-state">{!hydrated || !isReady ? "catching up" : isSyncError ? "not live" : "live"}</span>
         {" · "}
         rows: <b data-testid="ssr-row-count">{data.length}</b>
       </p>
+      {/* The loader preloaded the collection, so its rendered rows stay when the
+          browser's own load fails. */}
+      {isSyncError && <p role="alert">Live updates have stopped, so these todos may be out of date. Reload the page.</p>}
       <ul data-testid="ssr-todo-list" style={{ listStyle: "none", padding: 0 }}>
         {data.map((t) => (
           <li key={t.id} data-testid={`ssr-todo-${t.id}`} style={{ padding: "4px 0" }}>

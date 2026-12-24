@@ -23,7 +23,7 @@ const items = createCollection(
 
 // Mounting requests this category's subset; unmounting releases it.
 function CategoryPanel({ category }: { category: string }): JSX.Element {
-  const { data } = useLiveQuery((q) =>
+  const { data, isLoading, isLoadingError, isSyncError } = useLiveQuery((q) =>
     q
       .from({ i: items })
       .where(({ i }) => eq(i.category, category))
@@ -31,8 +31,14 @@ function CategoryPanel({ category }: { category: string }): JSX.Element {
   )
   return (
     <ul data-testid={`panel-${category}`} style={{ border: "1px solid #ddd", borderRadius: 8, padding: 12, minHeight: 80 }}>
-      {data.length === 0 ? (
-        <li style={{ color: "#999", listStyle: "none" }}>(nothing loaded for {category})</li>
+      {isSyncError && <li role="alert" style={{ listStyle: "none" }}>Live updates have stopped. Reload the page to see changes.</li>}
+      {isLoadingError ? (
+        // An error is not an empty category: this query failed, the others go on.
+        <li role="alert" style={{ listStyle: "none" }}>Could not load category {category}. Open it again to retry.</li>
+      ) : isLoading ? (
+        <li style={{ color: "#999", listStyle: "none" }}>Loading…</li>
+      ) : data.length === 0 ? (
+        <li style={{ color: "#999", listStyle: "none" }}>(no items in {category})</li>
       ) : (
         data.map((i) => (
           <li key={i.id} data-id={i.id}>
