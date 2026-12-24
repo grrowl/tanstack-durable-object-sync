@@ -530,15 +530,18 @@ What your code sees:
 | any other `Error` | A read had no answer in time, or a write was over its limit before there was a connection. The message of such a write ends with "it was never sent", and it did not run. |
 
 A read error reaches you through the collection. If the first load of an eager
-collection fails, `preload()` rejects and its status is `error`. A failed
-on-demand query fails by itself, and the collection stays usable. If a collection
-was already showing rows and its live feed ends with an error, the rows stay and
-`collection.health.hasErrors` is true: show that they may be out of date. On a
-transport that still works, start again with `collection.reload()`, and mount a
-failed live query again. A row the collection cannot accept ends its live feed in
-the same way, e.g. when your `getKey` throws for it. Nothing that arrived together
-with that row is applied. An error thrown by your own `subscribeChanges` callback
-ends the live feed too, because `@tanstack/db` passes it on, so catch errors there.
+collection fails, `preload()` rejects and its status is `error`. A failed on-demand
+query fails by itself, and the collection stays usable. If a collection was already
+showing rows and its live feed ends with an error, the rows stay and
+`collection.health.hasErrors` is true: show that they may be out of date. On a transport
+that still works, start again with `collection.reload()`, and mount a failed live query
+again. If a "load older" fails, show that and offer it again: until the window moves
+again, `@tanstack/db` can leave that list unchanged while its health looks fine.
+`utils.setWindow()` rejects then. `fetchNextPage()` does not, but `pages` has not grown.
+A row the collection cannot accept ends its live feed in the same way, e.g. when your
+`getKey` throws for it. Nothing that arrived together with that row is applied. An error
+thrown by your own `subscribeChanges` callback ends the live feed too, because
+`@tanstack/db` passes it on, so catch errors there.
 
 **Auth tokens.** If your auth is a token and not a cookie, pass your own `open`. It
 runs for every connection, so refresh the token there:
