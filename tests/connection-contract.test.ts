@@ -315,7 +315,7 @@ describe("one failure path", () => {
       expect(e.message).toMatch(/4403: removed from this room/)
     }
     expect(await write).toBeInstanceOf(ConnectionLostError) // it was sent: the outcome is not known
-    expect((await read).message).toMatch(/connection lost/)
+    expect(await read).toBeInstanceOf(TransportClosedError)
     expect(closed).toEqual([[4403, "removed from this room"]])
 
     expect(await caught(t.sendMut(mut("later")))).toBeInstanceOf(TransportClosedError)
@@ -455,16 +455,38 @@ describe("one failure path", () => {
     t.close()
   })
 
-  it("a page is not carried to the next socket: its reader is told, and asks again", async () => {
-    const { t, sockets } = fakes()
+  it("a page lasts through an outage, is asked for again after the catch-ups, and its old answer is ignored", async () => {
+    let down = false
+    const { t, sockets } = fakes({ timeoutMs: 150 })
+    const { open } = t as unknown as { open: () => WebSocketLike }
+    Object.assign(t, { open: () => (down ? Promise.reject(new Error("offline")) : open()) })
     t.subscribe("a", "messages", reader().handler)
-    const read = caught(t.fetch(page("p")))
+    const read = t.fetch(page("p"))
     await t.connect()
+    sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "1" })
+    down = true
     sockets[0]!.drop(1006)
-    expect((await read).message).toMatch(/connection lost before the page arrived/)
-    await t.connect()
-    expect(kinds(sockets[1]!)).toEqual(["hello", "sub:a"])
+    await sleep(300) // twice its limit, with no connection open
+    down = false
+    await expect.poll(() => kinds(sockets[1]!)).toEqual(["hello", "sub:a", "fetch"])
+    sockets[0]!.frame({ t: "page", fetchId: "p", rows: [{ id: "old" }] })
+    sockets[1]!.frame({ t: "page", fetchId: "p", rows: [{ id: "new" }] })
+    expect(await read).toEqual([{ id: "new" }])
     t.close()
+  })
+
+  it("a page still ends: with a server that never answers it, or drops every socket", async () => {
+    for (const drops of [false, true]) {
+      const { t, sockets } = fakes({
+        timeoutMs: 100,
+        prepare: (f) => (f.onSend = (x) => void (x.t === "hello" ? queueMicrotask(() => f.hello()) : drops && queueMicrotask(() => f.drop(1006)))),
+      })
+      const start = Date.now()
+      expect((await caught(t.fetch(page("p")))).message).toMatch(/no answer within 100 ms/)
+      expect(Date.now() - start).toBeLessThan(1000)
+      expect(sockets.length).toBeLessThanOrEqual(drops ? 11 : 1)
+      t.close()
+    }
   })
 
   describe("a live subscription after a drop", () => {

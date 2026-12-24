@@ -49,8 +49,8 @@ Before 1.0, the public API changed between 0.x releases.
   5 seconds, and the first load of a collection could wait for ever. The limit counts from
   the moment the read or write was asked for, retries included. Raise it for a large
   eager collection, or use `syncMode: "on-demand"`. Reads of a server render have the same
-  limit. The catch-up of a live collection after a drop is the exception: its limit counts
-  only the time with a connection open.
+  limit. The catch-up of a live collection after a drop, and a page of a live query, are
+  the exception: their limit counts only the time with a connection open.
 - **A transport that ended stays ended.** After `close()`, a 4000 to 4999 close or a
   `reconnectDelay` that returned `null`, `connect()` and later reads and writes reject with
   `TransportClosedError`. They used to revive it. A 4000 to 4999 close ends the transport
@@ -153,6 +153,10 @@ Before 1.0, the public API changed between 0.x releases.
 - **A limited on-demand query keeps the right rows after a change.** When a row moved out of
   the window, the query could keep that row and miss the one that took its place. Each
   request with a limit now reads its rows again.
+- **A limited on-demand list comes back right after an outage.** When the list had asked for
+  its next rows and the connection went, that request failed. The list stayed short, or
+  stopped taking changes, until the user loaded older rows. Now the request waits for the
+  connection. It is sent again after the list has caught up on what it missed.
 - **A row that moves between two on-demand queries is not seen gone in between.** The changes
   of one broadcast to one collection are applied in one step.
 - **`reload()` no longer brings back a deleted row.** This happened when the row arrived while a

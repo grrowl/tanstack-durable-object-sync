@@ -492,8 +492,8 @@ A connection can also die without a close. After 25 seconds with nothing receive
 the client sends a ping, and it reconnects if no answer comes within 10 seconds. The
 runtime answers the ping, so the Durable Object stays asleep.
 
-**One time limit.** `timeoutMs` (default 10 000) is the longest a first read, a
-page of a live query, or a write waits, retries included. It does not restart when
+**One time limit.** `timeoutMs` (default 10 000) is the longest a first read or a
+write waits, retries included. It does not restart when
 rows arrive. If an eager collection is so large that its first snapshot can take
 longer on a slow network, raise the limit or load it with
 `syncMode: "on-demand"`. The whole snapshot of an eager collection is also held in
@@ -504,10 +504,12 @@ background tab or on a sleeping phone, so an error can come later than the limit
 The server remembers each write for `dedupRetentionMs`, one hour by default. "At most
 once" holds for that long, so keep `timeoutMs` well below it.
 
-The same limit bounds the catch-up after a lost connection. It counts only the time
-with a connection open, and at least a tenth of the limit for each connection that
-drops before the catch-up is complete. While there is none, your collections keep their rows and the
-transport keeps trying.
+The same limit bounds the catch-up after a lost connection, and a page: the rows a
+live query asks for when it already has a subscription, e.g. for "load older". For
+these it counts only the time with a connection open, and at least a tenth of the limit
+for each connection that drops before the answer is complete. While there is none, your
+collections keep their rows and the transport keeps trying. A "load older" made offline
+waits, and loads when the connection is back.
 
 **The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`
 says), or a `reconnectDelay` function that returns `null` ends the transport for

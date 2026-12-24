@@ -189,8 +189,8 @@ export interface TransportOptions {
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
   /** The time limit in ms for a dial with its hello, a first read, a page and a
    *  write. Each counts from the moment it was asked for, retries included, and
-   *  is never restarted. The catch-up after a drop has the same limit, and counts
-   *  only time with a socket open, at least a tenth of the limit for each socket.
+   *  is never restarted. For a page and for the catch-up after a drop it counts only
+   *  time with a socket open, at least a tenth of the limit for each socket.
    *  Default 10 000. Raise it for a large eager collection. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
@@ -206,7 +206,19 @@ export interface TransportOptions {
   onClosed?: (code: number | undefined, reason: string | undefined) => void
 }
 
-interface Subscription {
+/** A read that lasts through an outage: its time limit stands still while no socket is
+ *  open. */
+interface Limited {
+  timer: ReturnType<typeof setTimeout> | null
+  /** When `timer` began, and what is left of the limit in ms. Null for a first read,
+   *  whose limit never stands still. */
+  since: number
+  left: number | null
+  /** Its time is up. */
+  expire: () => void
+}
+
+interface Subscription extends Limited {
   handler: SubHandler
   frame: Extract<ClientFrame, { t: "sub" }>
   /** Its place in the log. Null until one whole snapshot is applied, and again
@@ -217,18 +229,12 @@ interface Subscription {
   /** What has arrived of the answer in progress. */
   rows: Array<unknown>
   changes: Array<RowChange>
-  /** Runs while this sub waits for its answer: a first read from its
-   *  registration, a catch-up while a socket is open. */
-  timer: ReturnType<typeof setTimeout> | null
-  /** What is left of a catch-up's time limit in ms. Null before the first answer. */
-  left: number | null
 }
 
-interface Page {
+interface Page extends Limited {
   frame: Uint8Array
   resolve: (rows: Array<unknown>) => void
   reject: (e: unknown) => void
-  timer: ReturnType<typeof setTimeout>
 }
 
 interface Write {
@@ -379,7 +385,6 @@ export class WebSocketTransport<Api = unknown> {
       if (this.ended) return
       this.dialing = null
       this.retry(e)
-      for (const id of this.pages.keys()) take(this.pages, id)!.reject(e)
     })
     return p
   }
@@ -392,7 +397,7 @@ export class WebSocketTransport<Api = unknown> {
       const fail = (e: unknown): void => {
         waiting = false
         closeQuietly(socket)
-        this.pauseCatchUps()
+        this.pauseLimits()
         reject(e)
       }
       signal.addEventListener("abort", () => fail(signal.reason), { once: true })
@@ -400,9 +405,9 @@ export class WebSocketTransport<Api = unknown> {
         socket = ws
         if (!waiting) return closeQuietly(ws)
         // The server can be reached, so from here on a live sub that stays without
-        // its catch-up is stale without a sign.
+        // its catch-up, or a list without its page, is stale without a sign.
         this.wsOpenedAt = performance.now()
-        for (const [subId, sub] of this.subs) this.startLimit(subId, sub)
+        for (const read of [...this.subs.values(), ...this.pages.values()]) this.startLimit(read)
         // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
         // binary frames arrive as ArrayBuffer (workerd already does). Without this
         // no frame decodes, and each one would drop the socket.
@@ -456,7 +461,8 @@ export class WebSocketTransport<Api = unknown> {
     if (ping) this.startHeartbeat()
     for (const sub of this.subs.values()) if (this.ws === ws) this.sendSub(sub)
     for (const [txId, w] of [...this.writes]) if (this.ws === ws) this.sendWrite(txId, w)
-    for (const page of this.pages.values()) if (this.ws === ws) this.send(page.frame)
+    // Last, so each page is read after the catch-ups, and answers for them too.
+    for (const page of this.pages.values()) if (this.ws === ws) this.sendPage(page)
   }
 
   /** Begin, or begin again, the wait for the next ping. */
@@ -480,9 +486,9 @@ export class WebSocketTransport<Api = unknown> {
     closeQuietly(ws)
   }
 
-  /** The current socket is gone, unexpectedly. Subscriptions and sent writes stay,
-   *  for the next one. A page does not: it was read at a position the next socket's
-   *  catch-up may pass, so its reader asks again. */
+  /** The current socket is gone, unexpectedly. Everything pending stays, for the next
+   *  one. A page does too: core does not ask for a failed one again, and a list whose
+   *  window could not move takes no change until it moves again. */
   private lost(cause: unknown): void {
     if (!this.ws) return
     this.detach()
@@ -493,11 +499,8 @@ export class WebSocketTransport<Api = unknown> {
       sub.rows = []
       sub.changes = []
     }
-    this.pauseCatchUps()
+    this.pauseLimits()
     if (!silent && performance.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
-    for (const id of this.pages.keys()) {
-      take(this.pages, id)!.reject(new Error(`connection lost before the page arrived: ${id}`, { cause }))
-    }
     this.retry(cause)
   }
 
@@ -576,11 +579,13 @@ export class WebSocketTransport<Api = unknown> {
       rows: [],
       changes: [],
       timer: null,
+      since: 0,
       left: null,
+      expire: () => this.expireSub(subId, sub),
     }
     take(this.subs, subId)
     this.subs.set(subId, sub)
-    this.startLimit(subId, sub)
+    this.startLimit(sub)
     const refusal = this.ended ?? this.unsendable(sub.frame)
     if (refusal) queueMicrotask(() => this.failSub(subId, sub, refusal))
     else if (this.ws) this.sendSub(sub)
@@ -591,32 +596,35 @@ export class WebSocketTransport<Api = unknown> {
     if (take(this.subs, subId) && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
   }
 
-  /** Run the time limit of `sub`, unless it is running already. */
-  private startLimit(subId: string, sub: Subscription): void {
-    sub.timer ??= setTimeout(() => {
-      const { left } = sub
-      if (left === null) return this.failSub(subId, sub, this.timeLimit(`subscription '${subId}'`))
-      // The peer left a catch-up unanswered: whoever reads next needs another socket,
-      // and every catch-up that waited as long as this one is over with it.
-      const over = [...this.subs]
-        .filter(([, s]) => s.timer !== null && s.left !== null && s.left <= left)
-        .map(([id, s]) => [id, s, this.timeLimit(`subscription '${id}'`)] as const)
-      this.lost(over[0]![2])
-      for (const [id, s, error] of over) this.failSub(id, s, error)
-    }, sub.left ?? this.timeoutMs)
+  /** Run the time limit of a read, unless it is running already. */
+  private startLimit(read: Limited): void {
+    if (read.timer !== null) return
+    read.since = performance.now()
+    read.timer = setTimeout(read.expire, read.left ?? this.timeoutMs)
   }
 
-  /** No socket is open, so the time limit of a catch-up stands still. The socket that
-   *  went away costs a tenth of the limit at least, or a server that drops every
-   *  socket at once would keep a stale feed waiting for ever. */
-  private pauseCatchUps(): void {
-    const spent = Math.max(performance.now() - this.wsOpenedAt, this.timeoutMs / 10)
-    for (const [subId, sub] of this.subs) {
-      if (sub.left === null || sub.timer === null || sub.left <= 0) continue
-      clearTimeout(sub.timer)
-      sub.timer = null
-      sub.left -= spent
-      if (sub.left <= 0) this.startLimit(subId, sub) // used up: it ends now
+  private expireSub(subId: string, sub: Subscription): void {
+    const { left } = sub
+    if (left === null) return this.failSub(subId, sub, this.timeLimit(`subscription '${subId}'`))
+    // The peer left a catch-up unanswered: whoever reads next needs another socket,
+    // and every catch-up that waited as long as this one is over with it.
+    const over = [...this.subs]
+      .filter(([, s]) => s.timer !== null && s.left !== null && s.left <= left)
+      .map(([id, s]) => [id, s, this.timeLimit(`subscription '${id}'`)] as const)
+    this.lost(over[0]![2])
+    for (const [id, s, error] of over) this.failSub(id, s, error)
+  }
+
+  /** No socket is open, so these time limits stand still. The socket that went away
+   *  costs a tenth of the limit at least, or a server that drops every socket at once
+   *  would keep a read waiting for ever. */
+  private pauseLimits(): void {
+    for (const read of [...this.subs.values(), ...this.pages.values()]) {
+      if (read.left === null || read.timer === null || read.left <= 0) continue
+      clearTimeout(read.timer)
+      read.timer = null
+      read.left -= Math.max(performance.now() - read.since, this.timeoutMs / 10)
+      if (read.left <= 0) this.startLimit(read) // used up: it ends now
     }
   }
 
@@ -683,11 +691,22 @@ export class WebSocketTransport<Api = unknown> {
     const encoded = this.codec.encode(frame)
     if (encoded.byteLength > MAX_FRAME_BYTES) throw new Error(tooLarge(encoded.byteLength))
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => take(this.pages, id)?.reject(this.timeLimit(`fetch '${id}'`)), askedAt + this.timeoutMs - Date.now())
-      this.pages.set(id, { frame: encoded, resolve, reject, timer })
-      if (this.ws) this.send(encoded)
+      const expire = (): void => {
+        const error = this.timeLimit(`fetch '${id}'`)
+        take(this.pages, id)
+        this.lost(error) // as for a catch-up: whoever asks next needs another socket
+        reject(error)
+      }
+      const page = { frame: encoded, resolve, reject, timer: null, since: 0, left: askedAt + this.timeoutMs - Date.now(), expire }
+      this.pages.set(id, page)
+      if (this.ws) this.sendPage(page)
       else void this.dial()
     })
+  }
+
+  private sendPage(page: Page): void {
+    this.startLimit(page)
+    this.send(page.frame)
   }
 
   private async sendAwaitingReceipt(frame: ClientFrame, txId: string): Promise<{ result?: unknown }> {
