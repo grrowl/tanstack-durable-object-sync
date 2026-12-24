@@ -87,7 +87,7 @@ describe("reconnect before a sub's first snapshot", () => {
     gate.hold = true
     const q2 = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "01")))
     const loaded = q2.preload()
-    await sleep(30) // q2's sub was sent and answered; the answer is lost in the drop
+    await waitFor(() => gate.queue.length === 2) // q2's sub was sent and answered; the answer is lost in the drop
     gate.queue.length = 0 // the dead socket's frames never arrive
     gate.hold = false
     await dropSocket(r)
@@ -108,11 +108,11 @@ describe("reconnect before a sub's first snapshot", () => {
     await t.connect()
     gate.hold = true
     void messages.preload().catch(() => {})
-    await sleep(30) // snap m00, snap m01, snap m02, snap-end are held
+    await waitFor(() => gate.queue.length === 4) // snap m00, snap m01, snap m02, snap-end are held
     gate.queue.splice(0).slice(0, 2).forEach((deliver) => deliver()) // m00, m01 arrive; the rest is lost
     await serverExec(r, "DELETE FROM messages WHERE id = ?", "m01")
-    await sleep(10)
-    gate.queue.length = 0 // its delta dies with the socket
+    await waitFor(() => gate.queue.length === 2)
+    gate.queue.length = 0 // its delta and the boundary die with the socket
     gate.hold = false
     await dropSocket(r)
     await waitFor(() => messages.size === 2)

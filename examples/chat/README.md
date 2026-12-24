@@ -4,6 +4,11 @@ A minimal multi-client chat: a Cloudflare Worker + `SessionDO` (the sync DO) and
 a React client using `useLiveQuery` over a DO-backed collection. Optimistic
 sends, live cross-tab sync, reconnect — the whole stack end to end.
 
+> [!WARNING]
+> This is a demo with no authorization. It believes the `user` in the URL, and anyone can
+> read every room and clear it. For a real app, use the
+> [`enterRoom` helper](../../README.md#2-decide-who-may-enter-in-your-worker-the-trust-boundary) in the README.
+
 The example imports the library from source (`../../src`), so it always tracks
 the current code. A published consumer would `import` from
 `tanstack-durable-object-sync` / `.../client` instead.

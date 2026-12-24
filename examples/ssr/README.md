@@ -6,6 +6,11 @@ dehydrates it into the router payload and hydrates in the browser for an instant
 first paint. The browser then takes its own snapshot over the socket, which
 replaces the rendered rows in one step. The list is never empty in between.
 
+> [!WARNING]
+> This is a demo with no authorization. Anyone can read and change the list, on the socket
+> and in the render. For a real app, send both through the
+> [`enterRoom` helper](../../README.md#2-decide-who-may-enter-in-your-worker-the-trust-boundary) in the README.
+
 Built on the **released** TanStack DB SSR API and the official
 [`@tanstack/react-router-with-db`](https://www.npmjs.com/package/@tanstack/react-router-with-db)
 Start adapter — `routerWithDbClient(router, dbClient)` handles DbProvider,

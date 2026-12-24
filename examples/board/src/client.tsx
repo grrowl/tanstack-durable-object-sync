@@ -48,7 +48,7 @@ function Board({ total }: { total: number }): JSX.Element {
   // Window grows via setWindow -> cursor loadSubset (scroll-back). No .limit():
   // the hook owns the window. The table is already seeded before this mounts
   // (see boot()), so the initial bounded snapshot has data to return.
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage } = useLiveInfiniteQuery(
+  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading, isLoadingError, isSyncError } = useLiveInfiniteQuery(
     (q) => q.from({ t: tasks }).orderBy(({ t }) => t.updated_at, "desc"),
     { pageSize: PAGE },
   )
@@ -126,8 +126,13 @@ function Board({ total }: { total: number }): JSX.Element {
             <button data-testid="del" onClick={() => del(t)} title="delete">🗑</button>
           </div>
         ))}
-        {rows.length === 0 && <div style={{ padding: 16, color: "#999" }}>loading window…</div>}
+        {isLoadingError ? (
+          <div role="alert" style={{ padding: 16 }}>Could not load the tasks. Reload the page to try again.</div>
+        ) : (
+          rows.length === 0 && <div style={{ padding: 16, color: "#999" }}>{isLoading ? "loading window…" : "no tasks"}</div>
+        )}
       </div>
+      {isSyncError && <p role="alert">Some tasks could not be loaded or updated. The list may be out of date.</p>}
       <p style={{ color: "#999", fontSize: 12 }}>
         scroll to load older pages (cursor fetch){hasNextPage ? "" : " · end"}
       </p>

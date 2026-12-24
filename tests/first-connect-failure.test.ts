@@ -16,6 +16,7 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 
 interface Dial {
   down: boolean
+  failed?: number
 }
 /** A real transport to the DO whose dial fails while `dial.down`. */
 function transportFor(r: string, dial: Dial, timeoutMs = 5_000): WebSocketTransport<TestApi> {
@@ -24,7 +25,10 @@ function transportFor(r: string, dial: Dial, timeoutMs = 5_000): WebSocketTransp
     reconnectDelay: () => 5,
     timeoutMs,
     open: async () => {
-      if (dial.down) throw new Error("dial failed: server unreachable")
+      if (dial.down) {
+        dial.failed = (dial.failed ?? 0) + 1
+        throw new Error("dial failed: server unreachable")
+      }
       const res = await SELF.fetch(`https://example.com/sync/${r}`, { headers: { Upgrade: "websocket" } })
       const ws = res.webSocket
       if (!ws) throw new Error("no webSocket")
@@ -62,7 +66,7 @@ describe("a server that is unreachable at the first load", () => {
       const t = transportFor(await seededRoom(syncMode), dial)
       const hi = query(collection(t, syncMode))
       const loaded = hi.preload()
-      await sleep(40) // several dials have failed
+      await expect.poll(() => dial.failed).toBeGreaterThan(2)
       expect(hi.status).toBe("loading")
       dial.down = false
       await within(loaded)

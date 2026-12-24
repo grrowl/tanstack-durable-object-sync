@@ -30,8 +30,11 @@ const messages = createCollection(
 )
 
 function App(): JSX.Element {
-  const { data } = useLiveQuery((q) => q.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"))
+  const { data, isLoading, isLoadingError, isSyncError } = useLiveQuery((q) =>
+    q.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"),
+  )
   const [text, setText] = useState("")
+  const [clearFailed, setClearFailed] = useState("")
 
   const send = (): void => {
     const content = text.trim()
@@ -44,10 +47,16 @@ function App(): JSX.Element {
   // "Clear the room" is a COMMAND, not a mutation — it isn't a typed single-row
   // write, so it goes over transport.sendCall (RPC), not the collection. Its
   // server-side DELETE broadcasts delete deltas to every tab (this one included,
-  // via the live query), and resolves with the count it removed.
+  // via the live query), and resolves with the count it removed. It rejects when
+  // the server cannot be reached or says no.
   const clear = async (): Promise<void> => {
-    const { deleted } = await transport.call.clearRoom()
-    console.log(`cleared ${deleted} message(s)`)
+    setClearFailed("")
+    try {
+      const { deleted } = await transport.call.clearRoom()
+      console.log(`cleared ${deleted} message(s)`)
+    } catch (e) {
+      setClearFailed(`Could not clear the room: ${(e as Error).message}`)
+    }
   }
 
   return (
@@ -76,7 +85,11 @@ function App(): JSX.Element {
           background: "#fafafa",
         }}
       >
-        {data.length === 0 ? (
+        {isLoadingError ? (
+          <p role="alert">Could not load the messages. Reload the page to try again.</p>
+        ) : isLoading ? (
+          <p style={{ color: "#999" }}>Loading…</p>
+        ) : data.length === 0 ? (
           <p style={{ color: "#999" }}>No messages yet — say hi.</p>
         ) : (
           data.map((m) => (
@@ -86,6 +99,8 @@ function App(): JSX.Element {
           ))
         )}
       </div>
+      {isSyncError && <p role="alert">Live updates have stopped. Reload the page to see new messages.</p>}
+      {clearFailed && <p role="alert">{clearFailed}</p>}
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -99,7 +114,8 @@ function App(): JSX.Element {
           placeholder="message…"
           style={{ flex: 1, padding: 8, borderRadius: 6, border: "1px solid #ccc" }}
         />
-        <button type="submit" style={{ padding: "8px 16px", borderRadius: 6 }}>
+        {/* A collection whose first load failed takes no writes. */}
+        <button type="submit" disabled={isLoadingError} style={{ padding: "8px 16px", borderRadius: 6 }}>
           send
         </button>
       </form>

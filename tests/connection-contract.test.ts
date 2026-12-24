@@ -682,7 +682,8 @@ describe("through real collections", () => {
     hold = true // the server's answers to what follows are on the way
     const loading = caught(eager(t, "files").preload())
     const querying = caught(query(source, "y").preload())
-    await sleep(20)
+    const subs = () => runInDurableObject(stubFor(room), (_i, s) => s.storage.sql.exec("SELECT * FROM _sync_subs").toArray().length)
+    await expect.poll(subs).toBe(4) // the two loaded ones and these two
 
     await runInDurableObject(stubFor(room), (_i, s) => s.getWebSockets().forEach((ws) => ws.close(4403, "revoked")))
     expect((await loading).message).toMatch(/4403: revoked/)
