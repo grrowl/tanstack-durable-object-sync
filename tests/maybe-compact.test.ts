@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: maybeCompact is the opportunistic housekeeping path — it fires only every
 // `compactionEvery` drained mutations and runs compaction + retention prune +
@@ -19,7 +20,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/maint/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

@@ -7,6 +7,7 @@ import {
   type WebSocketLike,
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
+import { answersHello } from "./hello.ts"
 
 // WHY (ADR-0016 §3, amendment 2026-11-17): the reconnect attempt counter used
 // to reset on every successful open. A server that accepts a socket and then
@@ -30,7 +31,7 @@ async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
 }
 
 function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
 }
 
 /** Make every later Date.now() read `ms` further on, so a socket opened before
@@ -64,6 +65,7 @@ describe("a server that accepts, answers, then closes every time (real DO)", () 
       onDelta: () => {},
       onUptodate: closeAfterAnswer,
       onReset: closeAfterAnswer,
+      onError: () => {},
     }
     const attempts: Array<number> = []
     let opens = 0
@@ -84,7 +86,8 @@ describe("a server that accepts, answers, then closes every time (real DO)", () 
         return ws as unknown as WebSocketLike
       },
     })
-    await t.subscribe("s1", "messages", answered)
+    t.subscribe("s1", "messages", answered)
+    await t.connect()
 
     // A fixed window. With growth the delays are 2, 4, 8, … 256 ms, so about
     // eight dials fit; with the counter stuck at 1 the client dials every few
@@ -109,12 +112,13 @@ interface Fake {
 
 function makeFake(): Fake {
   const listeners = new Map<string, Array<(ev: object) => void>>()
+  const emit = (type: string, ev: object): void => {
+    for (const l of listeners.get(type) ?? []) l(ev)
+  }
   return {
-    emit: (type, ev) => {
-      for (const l of listeners.get(type) ?? []) l(ev)
-    },
+    emit,
     ws: {
-      send: () => {},
+      send: (data) => void answersHello(data, emit),
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []
@@ -170,7 +174,8 @@ describe("what proves a connection healthy (ADR-0016 §3)", () => {
       delays.push(d)
       return d
     })
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
 
     // Two young deaths build up the backoff: 5 ms, then 10 ms.
     await dropYoung()
@@ -192,7 +197,8 @@ describe("what proves a connection healthy (ADR-0016 §3)", () => {
     // that resets earlier (say on the first frame) lets a server that closes
     // a little later than that loop at the first-attempt delay.
     const { t, attempts, fakes, dropYoung } = fakeTransport(() => 1)
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     await dropYoung()
     ageOpenSocketsBy(HEALTHY_OPEN_MS - 1_000)
     fakes[1]!.emit("close", { code: 1011 })
@@ -202,57 +208,24 @@ describe("what proves a connection healthy (ADR-0016 §3)", () => {
   })
 })
 
-describe("the next run of auto-reconnect starts at attempt 1", () => {
-  it("after a terminal stop, an app-driven connect() gets the policy's full budget again", async () => {
-    // A policy that gives up on attempt 3. Young deaths reach it; onClosed
-    // fires; the app reconnects (e.g. after re-auth). If the counter carried
-    // over, the first young death of the new run would be attempt 4 and the
-    // policy would give up at once.
-    const { t, attempts, fakes, closed, dropYoung } = fakeTransport((attempt) => (attempt >= 3 ? null : 1))
-    await t.subscribe("s1", "messages", noopHandler())
-    await dropYoung()
-    await dropYoung()
-    fakes[2]!.emit("close", { code: 1011 })
-    await waitFor(() => closed.length === 1)
-    expect(attempts).toEqual([1, 2, 3])
-
-    await t.connect()
-    expect(fakes.length).toBe(4)
-    await dropYoung()
-    expect(attempts).toEqual([1, 2, 3, 1])
-    t.close()
-  })
-
-  it("after close(), a revived transport (ADR-0020) starts from attempt 1", async () => {
-    const { t, attempts, dropYoung } = fakeTransport(() => 1)
-    await t.subscribe("s1", "messages", noopHandler())
-    await dropYoung()
-    await dropYoung()
-    expect(attempts).toEqual([1, 2])
-
-    t.close()
-    await t.connect()
-    await dropYoung()
-    expect(attempts).toEqual([1, 2, 1])
-    t.close()
-  })
-
-  it("a moment with zero subscriptions during an outage is not a new run", async () => {
+describe("demand during a backoff", () => {
+  it("a dial made on demand neither spends the policy's budget nor restarts it", async () => {
     // An on-demand app releases one live query and loads the next on each
     // route change, so the subscription count passes through zero while the
     // server is unreachable. Each new subscribe dials at once (a demand-driven
-    // connect) and fails. The count must keep growing: if the moment at zero
-    // reset it, ordinary navigation would erase the backoff, and a policy that
-    // gives up after N attempts would never give up while the user navigates.
+    // connect) and fails. If each failure asked the policy, ordinary navigation
+    // would use up a policy that gives up after N attempts in milliseconds.
     const { t, attempts, fakes, link } = fakeTransport(() => 60_000)
-    await t.subscribe("q0", "messages", noopHandler())
+    t.subscribe("q0", "messages", noopHandler())
+    await t.connect()
     link.down = true
     fakes[0]!.emit("close", { code: 1006 })
     for (let i = 1; i <= 3; i++) {
       t.unsubscribe(`q${i - 1}`)
-      await t.subscribe(`q${i}`, "messages", noopHandler()).catch(() => {})
+      t.subscribe(`q${i}`, "messages", noopHandler())
+      await expect(t.connect()).rejects.toThrow(/unreachable/)
     }
-    expect(attempts).toEqual([1, 2, 3, 4])
+    expect(attempts).toEqual([1])
     t.close()
   })
 })
@@ -260,12 +233,13 @@ describe("the next run of auto-reconnect starts at attempt 1", () => {
 describe("every way a socket goes away is judged the same", () => {
   it("a healthy connection that closes with no subscriptions left still resets the count", async () => {
     // The app left every view while connected, so the socket closed with zero
-    // subscriptions and nothing reconnected. It had worked for hours; the next
+    // subscriptions. It had worked for hours; the next
     // session must not pay for the outage before it. With a policy that gives
     // up at attempt 3, a stale count would make the next session's first young
     // drop terminal.
     const { t, attempts, fakes, closed, dropYoung } = fakeTransport((attempt) => (attempt >= 3 ? null : 1))
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     await dropYoung()
     await dropYoung()
     expect(attempts).toEqual([1, 2])
@@ -273,9 +247,10 @@ describe("every way a socket goes away is judged the same", () => {
     t.unsubscribe("s1") // connected: a plain unsub frame
     ageOpenSocketsBy(3 * 3600_000)
     fakes[2]!.emit("close", { code: 1006 }) // zero subscriptions, lived 3 h
-    await t.subscribe("s2", "messages", noopHandler())
+    t.subscribe("s2", "messages", noopHandler())
+    await t.connect()
     await dropYoung()
-    expect(attempts).toEqual([1, 2, 1])
+    expect(attempts).toEqual([1, 2, 1, 2])
     expect(closed).toEqual([])
     t.close()
   })
@@ -285,7 +260,8 @@ describe("every way a socket goes away is judged the same", () => {
     // reset the count, an app that writes during a server loop would hold the
     // count at 1: the original bug by another door.
     const { t, attempts, fakes } = fakeTransport(() => 60_000)
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     fakes[0]!.emit("close", { code: 1011 }) // timer armed for 60 s
     await t.connect() // the demand-driven dial wins
     expect(fakes.length).toBe(2)
@@ -300,7 +276,8 @@ describe("every way a socket goes away is judged the same", () => {
     // judged where it is abandoned: a young one leaves the count alone, a
     // healthy one resets it.
     const { t, attempts, fakes, dropYoung } = fakeTransport(() => 1)
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     await dropYoung()
     await dropYoung()
     fakes[2]!.emit("message", { data: codec.encode({ t: "snap-end", sub: "s1", seq: "5" }) })

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { answersHello } from "./hello.ts"
 
 // WHY: PRE-EXISTING bug found while grilling ADR-0011's forced-reconnect
 // design (the bug itself is in the plain reconnect path, present on this
@@ -30,7 +31,9 @@ function makeFake(): Fake {
       for (const l of listeners.get(type) ?? []) l(ev)
     },
     ws: {
-      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
+      send: (data) => {
+        if (!answersHello(data, fake.emit)) fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []
@@ -63,11 +66,12 @@ describe("reconnect window (drop → demand-driven connect before the timer)", (
         return f.ws
       },
     })
-    await t.subscribe(
+    t.subscribe(
       "s1",
       "messages",
-      { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} },
+      { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} },
     )
+    await t.connect()
     fakes[0]!.emit("message", { data: codec.encode({ t: "snap-end", sub: "s1", seq: "5" } satisfies ServerFrame) })
     expect(t.appliedCursor).toBe("5")
 

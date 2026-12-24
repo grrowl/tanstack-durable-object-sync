@@ -121,14 +121,10 @@ describe("on-demand loadSubset (M11) — refcounting", () => {
     expect(subs.length).toBe(2)
   })
 
-  it("resolves loadSubset on a rejected sub (reset, no snap-end) instead of hanging", async () => {
-    // An unsupported predicate / unknown collection makes the server send
-    // `reset` with NO `snap-end`. The load promise must still settle, or the
-    // live query's preload() hangs forever.
+  it("rejects loadSubset when the server refuses its sub", async () => {
     const rejectingTransport = {
-      connect: async () => {},
       subscribe: async (_subId: string, _table: string, handler: SubHandler) => {
-        handler.onReset() // rejection terminal — no snapshot follows
+        handler.onError(new Error("refused"))
       },
       unsubscribe: () => {},
       sendMut: async () => ({}),
@@ -136,11 +132,7 @@ describe("on-demand loadSubset (M11) — refcounting", () => {
     } as unknown as WebSocketTransport<TestApi>
     const { res } = startOnDemand(rejectingTransport)
 
-    // Resolves (does not hang); a 50ms race guards against regression.
-    await Promise.race([
-      res.loadSubset({ where: whereEq("body", "x") }),
-      new Promise((_r, reject) => setTimeout(() => reject(new Error("loadSubset hung on reset")), 50)),
-    ])
+    await expect(res.loadSubset({ where: whereEq("body", "x") })).rejects.toThrow("refused")
   })
 })
 
@@ -241,7 +233,6 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
 
     let liveHandler: SubHandler | undefined
     const transport = {
-      connect: async () => {},
       subscribe: async (_s: string, _t: string, h: SubHandler) => {
         liveHandler = h
         h.onSnapEnd()
@@ -418,17 +409,17 @@ describe("on-demand loadSubset (M11) — against the DO", () => {
     })
 
     // whereCurrent omitted — composing it away would run the ties SELECT
-    // unbounded. The server must reject (empty page), not return all 10 rows.
+    // unbounded. The server must refuse, not return all 10 rows.
     const orderBy = [{ expression: { type: "ref", path: ["body"] }, compareOptions: { direction: "desc" } }]
-    const rows = (await t.fetch({
+    const page = t.fetch({
       t: "fetch",
       fetchId: "f-bad",
       collection: "messages",
       cursor: { whereFrom: whereFunc("lt", "body", "5") } as never, // missing whereCurrent
       orderBy,
       limit: 2,
-    })) as Array<Msg>
-    expect(rows).toEqual([])
+    })
+    await expect(page).rejects.toMatchObject({ code: "UNSUPPORTED_QUERY" })
     t.close()
   })
 

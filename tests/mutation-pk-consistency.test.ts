@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { defineSync } from "../src/server/registry.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, MutOp, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 const receipt = (frame: ServerFrame): boolean => frame.t === "committed" || frame.t === "rejected"
@@ -25,7 +26,7 @@ const slugSchema = sync.schema({
 async function openWs(room: string): Promise<WebSocket> {
   const response = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = response.webSocket!
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

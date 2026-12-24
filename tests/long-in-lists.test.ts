@@ -7,6 +7,7 @@ import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import { whereJustUnderStoredCap } from "./row-over-cap.ts"
 import type { TestApi } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: Durable Object SQLite allows at most 100 bound parameters in one
 // statement. The `where` compiler used to bind one per `in` value, so a list of
@@ -26,7 +27,7 @@ async function openWs(r: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${r}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))
@@ -239,27 +240,28 @@ describe("a predicate over SQLite's limits is refused on purpose", () => {
     ["a bigint comparison value", bigint],
     ["a predicate too large to store", storedTooBig],
   ] as const) {
-    it(`sub: ${label} → reset, and nothing of the sub stays registered`, async () => {
+    it(`sub: ${label} → an error, and nothing of the sub stays registered`, async () => {
       const r = room("refuse")
       await seed(r, SEEDED)
       const ws = await openWs(r)
       send(ws, { t: "sub", subId: "s1", collection: "messages", where })
-      const frames = await collectUntil(ws, (f) => f.t === "reset" || f.t === "snap-end")
-      // No snapshot row precedes the refusal: the client treats a reset before
-      // snap-end as "holds no rows" (ADR-0023 D5).
-      expect(frames.map((f) => f.t)).toEqual(["reset"])
+      const frames = await collectUntil(ws, (f) => f.t === "error" || f.t === "snap-end")
+      // No snapshot row precedes the refusal.
+      expect(frames).toEqual([{ t: "error", request: "sub", id: "s1", code: expect.stringMatching(/^(UNSUPPORTED_QUERY|LIMIT)$/) }])
       expect(await persistedSubs(r)).toEqual([])
       await expectNoDeltaFor(ws, "m0")
       ws.close()
     })
 
-    it(`fetch: ${label} → an empty page`, async () => {
+    it(`fetch: ${label} → its answer`, async () => {
       const r = room("refuse-fetch")
       await seed(r, SEEDED)
       const ws = await openWs(r)
       send(ws, { t: "fetch", fetchId: "f1", collection: "messages", where })
-      const frames = await collectUntil(ws, (f) => f.t === "page")
-      expect(frames.at(-1)).toMatchObject({ t: "page", fetchId: "f1", rows: [] })
+      const reply = (await collectUntil(ws, (f) => f.t === "page" || f.t === "error")).at(-1)
+      // Storing is a sub's own limit: a fetch of that predicate is served.
+      if (where === storedTooBig) expect(reply).toMatchObject({ t: "page", fetchId: "f1", rows: [] })
+      else expect(reply).toEqual({ t: "error", request: "fetch", id: "f1", code: "UNSUPPORTED_QUERY" })
       ws.close()
     })
   }
@@ -268,14 +270,14 @@ describe("a predicate over SQLite's limits is refused on purpose", () => {
   // compiler's checks passed, is a refusal too. Here the predicate's stored
   // form fits, but the `_sync_subs` row (the sub id and socket id beside it)
   // does not.
-  it("sub: a statement SQLite still rejects for a limit → reset, and nothing stays registered", async () => {
+  it("sub: a statement SQLite still rejects for a limit → a LIMIT error, and nothing stays registered", async () => {
     const r = room("backstop")
     await seed(r, SEEDED)
     const ws = await openWs(r)
     const subId = "s1"
     send(ws, { t: "sub", subId, collection: "messages", where: whereJustUnderStoredCap() })
-    const frames = await collectUntil(ws, (f) => f.t === "reset" || f.t === "snap-end")
-    expect(frames.map((f) => f.t)).toEqual(["reset"])
+    const frames = await collectUntil(ws, (f) => f.t === "error" || f.t === "snap-end")
+    expect(frames).toEqual([{ t: "error", request: "sub", id: "s1", code: "LIMIT" }])
     expect(await persistedSubs(r)).toEqual([])
     await expectNoDeltaFor(ws, "m0")
     ws.close()
@@ -288,7 +290,7 @@ describe("a predicate over SQLite's limits is refused on purpose", () => {
     send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(2) })
     await collectUntil(ws, (f) => f.t === "snap-end")
     send(ws, { t: "sub", subId: "s1", collection: "messages", where: orOf101 })
-    await collectUntil(ws, (f) => f.t === "reset")
+    await collectUntil(ws, (f) => f.t === "error")
     expect(await persistedSubs(r)).toEqual([])
     await expectNoDeltaFor(ws, "m0")
     ws.close()
@@ -301,7 +303,7 @@ describe("a predicate over SQLite's limits is refused on purpose", () => {
     send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(2) })
     await collectUntil(ws, (f) => f.t === "snap-end")
     send(ws, { t: "sub", subId: "s1", collection: "no_such_collection" })
-    await collectUntil(ws, (f) => f.t === "reset")
+    await collectUntil(ws, (f) => f.t === "error")
     expect(await persistedSubs(r)).toEqual([])
     await expectNoDeltaFor(ws, "m0")
     ws.close()

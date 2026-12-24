@@ -7,6 +7,7 @@ import { MutationRejectedError, WebSocketTransport, type WebSocketLike } from ".
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, MutOp, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: a `mut` op's key is the row's pk, and the pk is client-supplied TEXT
 // (ADR-0001 D9 / 0007). `""` is never a real row identity, so the server refuses
@@ -26,7 +27,7 @@ async function openWs(path: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

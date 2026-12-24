@@ -20,6 +20,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 
@@ -27,7 +28,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -121,23 +122,23 @@ async function deltaMembers(room: string, where: unknown, explicitNull = false):
   return Array.from(members).sort()
 }
 
-/** Subscribe and return the type of the first terminal frame: "reset" or "snap-end". */
+/** Subscribe and return the type of the first terminal frame: "error" or "snap-end". */
 async function subTerminal(room: string, where: unknown): Promise<string> {
   const ws = await openWs(room)
   send(ws, { t: "sub", subId: "s1", collection: "messages", where })
-  const frames = await collectUntil(ws, (f) => f.t === "reset" || f.t === "snap-end")
+  const frames = await collectUntil(ws, (f) => f.t === "error" || f.t === "snap-end")
   ws.close()
   return frames[frames.length - 1]!.t
 }
 
 describe("SQL/JS predicate parity (ADR-0013)", () => {
   // ne: an off-floor operator @tanstack/db cannot compile. The SQL floor now
-  // rejects it too (it was removed from COMPARATORS), so BOTH paths answer with a
-  // `reset` — fail loud, never the old uncaught-throw hang. The supported
+  // rejects it too (it was removed from COMPARATORS), so BOTH paths answer with an
+  // error — fail loud, never the old uncaught-throw hang. The supported
   // not-equal is not(eq(...)), covered below and in subscriptions.test.ts.
-  it("ne: rejected with reset, never a hang (the old crash, fixed)", async () => {
+  it("ne: rejected with an error, never a hang (the old crash, fixed)", async () => {
     const where = fn("ne", ref("body"), val("x"))
-    expect(await subTerminal("pp-ne-snap", where), "ne sub must be rejected with reset").toBe("reset")
+    expect(await subTerminal("pp-ne-snap", where), "ne sub must be rejected").toBe("error")
   })
 
   // eq: exact match, no NULL edge. SQL `=` and JS `eq` both case-sensitive → only "lo".

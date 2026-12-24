@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: a filtered subscription must show only matching rows AND track
 // membership transitions — a row edited OUT of the predicate must be removed
@@ -16,7 +17,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

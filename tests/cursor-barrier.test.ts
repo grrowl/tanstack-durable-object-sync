@@ -2,6 +2,7 @@ import { SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY (ADR-0011 C1′, generalizing ADR-0002 C1): the client's single cursor may
 // only ever advance over a CONTIGUOUS applied prefix. Any server emission that
@@ -25,7 +26,7 @@ async function openWs(path: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

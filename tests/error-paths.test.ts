@@ -6,6 +6,7 @@ import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: these tests pin three load-bearing invariants in the server's error paths:
 //   1. Atomicity — a failed mutation leaves no partial state; nothing is applied
@@ -26,7 +27,7 @@ async function openWs(path: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

@@ -21,7 +21,14 @@
 
 import { DurableObject } from "cloudflare:workers"
 import { createFrameCodec, type FrameCodec } from "../wire/frame-codec.ts"
-import { type ClientFrame, POSITION, type ServerFrame } from "../wire/frames.ts"
+import {
+  CLOSE_PROTOCOL,
+  type ClientFrame,
+  POSITION,
+  PROTOCOL_VERSION,
+  type ReadErrorCode,
+  type ServerFrame,
+} from "../wire/frames.ts"
 import {
   compactChanges,
   currentSeq,
@@ -30,6 +37,7 @@ import {
   highWaterSeq,
   hydrateRows,
   initSchema,
+  logId,
   minChangeSeq,
   pruneChanges,
   readChangesSince,
@@ -54,14 +62,15 @@ import {
   valueTooLarge,
 } from "./sql-compiler.ts"
 import {
-  deletePersistedSocketSubs,
+  deletePersistedSocket,
   deletePersistedSub,
   encodeWhere,
+  hasPersistedHello,
   loadPersistedSubs,
+  persistHello,
   persistSub,
   SubscriptionRegistry,
-  type Sub,
-  sweepOrphanSubs,
+  sweepOrphanSockets,
 } from "./subscriptions.ts"
 
 /** Reserved hibernation tag stamped on every sync socket. The wake-time restore
@@ -131,10 +140,10 @@ export interface SyncSnapshotReq {
   orderBy?: unknown
   limit?: number
 }
-export interface SyncSnapshotRes {
-  rows: Array<Record<string, SqlStorageValue>>
-  cursor: string
-}
+export type SyncSnapshotRes =
+  | { rows: Array<Record<string, SqlStorageValue>>; cursor: string }
+  // The read could not be served. A value, because an error keeps no fields over RPC.
+  | { error: ReadErrorCode }
 
 /** The surface the mixin adds to `Base`. The four methods are real, runtime-
  *  dispatched overrides so workerd finds them on the prototype;
@@ -208,6 +217,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       #lastDedupSweepAt = 0
       readonly #broadcaster: Broadcaster
       readonly #liveWs = new Set<WebSocket>()
+      /** Sockets known to have said hello; `_sync_sockets` is the durable copy. */
+      readonly #greeted = new WeakSet<WebSocket>()
       /** txIds whose mut/call handler is running now, each mapped to a promise that
        *  settles when that attempt ends (ADR-0025, in-flight duplicates). */
       readonly #inflight = new Map<string, Promise<void>>()
@@ -315,13 +326,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        *  the same entries; `add` replaces).
        *
        *  A row whose predicate no longer compiles (a version change narrowed
-       *  the evaluator floor) closes the SOCKET with a non-terminal code
-       *  instead of sending `reset`: the client's `onReset` truncates but does
-       *  not re-subscribe (a reset would strand the query dead while its
-       *  cursor advances — codex review), whereas a close engages the
-       *  reconnect machinery, which re-subscribes everything recoverable and
-       *  routes the bad predicate through `#handleSub`'s pre-existing,
-       *  app-visible rejection.
+       *  the evaluator floor) closes the SOCKET with a non-terminal code: the
+       *  client reconnects, resubscribes what it still wants, and the bad
+       *  predicate is refused by `#handleSub` like any other.
        *
        *  The whole SQL compiler runs on each persisted `where`, with the
        *  table's columns checked (ADR-0013 amendment 2026-11-17), so any
@@ -351,9 +358,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
                   `restored sub '${clip(row.subId)}' on '${clip(row.collection)}' no longer compiles (${clip(e.message)}); ` +
                     `closing socket for clean re-subscribe`,
                 )
-                this.#dropSocketSubs(ws) // durable rows too — the retry must re-derive from the client
-                this.#liveWs.delete(ws)
-                ws.close(1011, "sync restore failed; resubscribe")
+                this.#closeSocket(ws, 1011, "sync restore failed; resubscribe")
                 break // remaining rows for this socket are moot
               }
               throw e
@@ -363,21 +368,16 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       }
 
       /** Drop subscriptions whose collection is not in the compiled schema —
-       *  in memory AND durably, with a `reset` so the client truncates
-       *  (correct terminal state: the collection is gone, there is nothing to
-       *  re-subscribe to). Covers a wake restoring rows from an older schema
+       *  in memory AND durably, with the error an unknown collection gets.
+       *  Covers a wake restoring rows from an older schema
        *  AND a mid-life re-registration that removed a collection; without
        *  this, such subs sit in the registry as zombies no drain will ever
        *  service (codex review). */
       #reconcileSubs(): void {
         for (const ws of this.#liveWs) {
-          const sid = this.#socketIdFor(ws)
           for (const sub of this.#subs.forWs(ws)) {
             if (this.#registry.collections.has(sub.collection)) continue
-            console.error(`sub '${clip(sub.subId)}' dropped: collection '${clip(sub.collection)}' is not registered`)
-            this.#subs.remove(ws, sub.subId)
-            if (sid) deletePersistedSub(this.#sql, sid, sub.subId)
-            this.#send(ws, { t: "reset", sub: sub.subId })
+            this.#refuseRead(ws, "sub", sub.subId, new ReadRefusal("UNKNOWN_COLLECTION", `'${sub.collection}' is not registered`))
           }
         }
       }
@@ -386,9 +386,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
 
       /**
        * One consistent snapshot of a collection plus a durable resume cursor,
-       * WITHOUT a WebSocket — the SSR read path (ADR-0011 D1). Throws on an
-       * unknown collection or an un-lowerable predicate (fail loud; RPC
-       * propagates the error to the caller).
+       * WITHOUT a WebSocket — the SSR read path (ADR-0011 D1). A read it cannot
+       * serve resolves with the same error code a socket read gets.
        *
        * `request` is REQUIRED and runs through the SAME gate as the WS upgrade:
        * the configured `parseAttachment` — pass the claims-bearing Request the
@@ -410,8 +409,15 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        */
       async readSyncSnapshot(req: SyncSnapshotReq, request: Request): Promise<SyncSnapshotRes> {
         await this.#parseAttachmentHook(request) // the one gate (claims unused until read-scoping exists)
-        const coll = this.#registry.collections.get(req.collection)
-        if (!coll) throw new Error(`readSyncSnapshot: unknown collection '${req.collection}'`)
+        try {
+          return this.#readSnapshot(req)
+        } catch (e) {
+          return { error: this.#readError("snapshot read", req.collection, e) }
+        }
+      }
+
+      #readSnapshot(req: SyncSnapshotReq): SyncSnapshotRes {
+        const coll = this.#collection(req.collection)
         const query = compileSubsetQuery(req.collection, {
           pk: coll.pk,
           where: req.where,
@@ -529,17 +535,18 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // guard (same limit, MutationRejectedError "FRAME_TOO_LARGE") is the
         // reliable rejection surface; this drop is defense in depth.
         const byteLen = message.byteLength
+        let decoded: unknown
         if (byteLen > this.maxFrameBytes) {
           console.error(`oversize frame dropped (${byteLen} bytes > maxFrameBytes ${this.maxFrameBytes})`)
-          return
+        } else {
+          try {
+            decoded = this.#codec.decode(message)
+          } catch {
+            // undecodable: dropped below
+          }
         }
-
-        let decoded: unknown
-        try {
-          decoded = this.#codec.decode(message)
-        } catch {
-          return // ignore undecodable frames
-        }
+        if (!this.#saidHello(ws)) return this.#handleHello(ws, decoded)
+        if (decoded === undefined) return
 
         // Shape-guard after decode (ADR-0012): a frame that decodes but has the
         // wrong structure is dropped + logged. The guard runs BEFORE any SQL
@@ -555,6 +562,12 @@ export function Syncable<Env = unknown, TUser = unknown>() {
             summary = String(decoded)
           }
           console.error("malformed frame dropped", clip(summary))
+          // A read still gets its answer when the frame says which read it is.
+          const { t, subId, fetchId } = (decoded ?? {}) as Record<string, unknown>
+          const id = t === "sub" ? subId : t === "fetch" ? fetchId : undefined
+          if (typeof id === "string") {
+            this.#refuseRead(ws, t as "sub" | "fetch", id, new ReadRefusal("UNSUPPORTED_QUERY", "malformed frame"))
+          }
           return
         }
 
@@ -569,8 +582,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           if (base) base.call(this, ws, code ?? 1000, reason ?? "", wasClean ?? false)
           return
         }
-        this.#dropSocketSubs(ws)
-        this.#liveWs.delete(ws)
+        this.#forgetSocket(ws)
       }
 
       override webSocketError(ws: WebSocket, error?: unknown): void {
@@ -579,21 +591,54 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           if (base) base.call(this, ws, error)
           return
         }
-        this.#dropSocketSubs(ws)
-        this.#liveWs.delete(ws)
+        this.#forgetSocket(ws)
       }
 
-      /** Drop a closed/errored socket's subscriptions, in memory AND durably
-       *  (ADR-0019). The `#compiled` guard covers a DO that never called
-       *  `registerSync` (no `initSchema`, no `_sync_subs`): it can have had no
-       *  subscriptions, so there is nothing durable to delete. */
-      #dropSocketSubs(ws: WebSocket): void {
+      /** Forget a closed or errored socket, in memory AND durably (ADR-0019).
+       *  The `#compiled` guard covers a DO that never called `registerSync` (no
+       *  `initSchema`): it has nothing durable to delete. */
+      #forgetSocket(ws: WebSocket): void {
         this.#broadcaster.discard(ws)
         this.#subs.removeAll(ws)
+        this.#greeted.delete(ws)
+        this.#liveWs.delete(ws)
         if (this.#compiled) {
           const sid = this.#socketIdFor(ws)
-          if (sid) deletePersistedSocketSubs(this.#sql, sid)
+          if (sid) deletePersistedSocket(this.#sql, sid)
         }
+      }
+
+      #closeSocket(ws: WebSocket, code: number, reason: string): void {
+        try {
+          ws.close(code, reason)
+        } catch {
+          // already closed
+        }
+        this.#forgetSocket(ws) // last: its storage may be what failed
+      }
+
+      /** True once this socket has said hello. Survives hibernation. */
+      #saidHello(ws: WebSocket): boolean {
+        if (this.#greeted.has(ws)) return true
+        const sid = this.#socketIdFor(ws)
+        if (!sid || !this.#compiled || !hasPersistedHello(this.#sql, sid)) return false
+        this.#greeted.add(ws)
+        return true
+      }
+
+      /** Answer a hello of our version with the log's id. Any other first frame
+       *  closes the socket: that peer cannot be understood, now or on a retry. */
+      #handleHello(ws: WebSocket, frame: unknown): void {
+        const f = frame as { t?: unknown; v?: unknown } | null | undefined
+        if (f?.t !== "hello") return this.#closeSocket(ws, CLOSE_PROTOCOL, "the first frame must be a hello")
+        if (f.v !== PROTOCOL_VERSION) {
+          return this.#closeSocket(ws, CLOSE_PROTOCOL, `this server speaks protocol version ${PROTOCOL_VERSION}`)
+        }
+        void this.#registry // throws when `registerSync` has not run: there is no log to name
+        const sid = this.#socketIdFor(ws)
+        if (sid) persistHello(this.#sql, sid)
+        this.#greeted.add(ws)
+        this.#send(ws, { t: "hello", v: PROTOCOL_VERSION, logId: logId(this.#sql) })
       }
 
       /** Shape-guard: returns true iff `v` is a structurally valid ClientFrame.
@@ -612,6 +657,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         const absent = (x: unknown): boolean => x === undefined || x === null
 
         switch (t) {
+          case "hello":
+            return true
           case "sub":
             return (
               isNonEmptyString(f["subId"]) &&
@@ -650,6 +697,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
 
       async #dispatch(ws: WebSocket, frame: ClientFrame): Promise<void> {
         switch (frame.t) {
+          case "hello":
+            return this.#handleHello(ws, frame)
           case "sub":
             return this.#handleSub(ws, frame)
           case "unsub": {
@@ -684,31 +733,18 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        *  — a concurrent mutation is either reflected in it or arrives as a delta
        *  AFTER it, never split across the two reads (ADR-0003). */
       #handleFetch(ws: WebSocket, frame: Extract<ClientFrame, { t: "fetch" }>): void {
-        // An id over the limit is refused first, with nothing read: an empty page
-        // echoes it once (ADR-0012 amendment 2026-11-17). A name over
-        // MAX_NAME_BYTES needs no check of its own: no collection can have it.
-        if (exceedsBytes(frame.fetchId, MAX_ID_BYTES)) {
-          console.error(`fetch '${clip(frame.fetchId)}' refused: id over ${MAX_ID_BYTES} bytes`)
-          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: [], seq: "0" })
-          return
-        }
-        this.#broadcaster.flushOne(ws)
-        const coll = this.#registry.collections.get(frame.collection)
-        if (!coll) {
-          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: [], seq: "0" })
-          return
-        }
-        // A cursor must carry BOTH halves (TanStack's CursorExpressions always
-        // does). A missing `whereCurrent` would otherwise compose to an empty
-        // predicate and run the ties SELECT unbounded — a silent full-table scan,
-        // which the operator floor exists to forbid. Reject loudly instead.
-        if (frame.cursor != null && (frame.cursor.whereCurrent == null || frame.cursor.whereFrom == null)) {
-          console.error(`fetch '${clip(frame.fetchId)}' on '${clip(frame.collection)}' rejected: malformed cursor`)
-          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: [], seq: String(currentSeq(this.#sql)) })
-          return
-        }
-        const seq = String(currentSeq(this.#sql))
         try {
+          refuseLongId(frame.fetchId)
+          const coll = this.#collection(frame.collection)
+          // A cursor must carry BOTH halves (TanStack's CursorExpressions always
+          // does). A missing `whereCurrent` would otherwise compose to an empty
+          // predicate and run the ties SELECT unbounded — a silent full-table scan,
+          // which the operator floor exists to forbid.
+          if (frame.cursor != null && (frame.cursor.whereCurrent == null || frame.cursor.whereFrom == null)) {
+            throw new ReadRefusal("UNSUPPORTED_QUERY", "malformed cursor")
+          }
+          this.#broadcaster.flushOne(ws)
+          const seq = String(currentSeq(this.#sql))
           const rows: Array<unknown> = []
           // Cursor present: ties first (base AND whereCurrent, unbounded boundary
           // set), then the bounded next page (base AND whereFrom). The cursor
@@ -735,15 +771,47 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           rows.push(...Array.from(this.#sql.exec(nq.sql, ...nq.params)))
           this.#send(ws, { t: "page", fetchId: frame.fetchId, rows, seq })
         } catch (e) {
-          // A statement SQLite still rejects for one of its limits is refused like
-          // the compiler's own checks: it is deterministic for a given statement
-          // and schema, so a retry cannot help.
-          if (e instanceof UnsupportedPredicateError || isSqliteLimitError(e)) {
-            console.error(`fetch '${clip(frame.fetchId)}' on '${clip(frame.collection)}' rejected: ${clip(errorMessage(e))}`)
-            this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: [], seq })
-            return
+          this.#refuseRead(ws, "fetch", frame.fetchId, e)
+        }
+      }
+
+      #collection(name: string): { table: string; pk: string } {
+        const coll = this.#registry.collections.get(name)
+        if (!coll) throw new ReadRefusal("UNKNOWN_COLLECTION", `unknown collection '${name}'`)
+        return coll
+      }
+
+      /** Log why a read was not served and return the code the reader gets. */
+      #readError(what: string, id: string, e: unknown): ReadErrorCode {
+        const code: ReadErrorCode =
+          e instanceof ReadRefusal
+            ? e.code
+            : e instanceof UnsupportedPredicateError
+              ? "UNSUPPORTED_QUERY"
+              : isSqliteLimitError(e)
+                ? "LIMIT"
+                : "INTERNAL"
+        console.error(`${what} '${clip(id)}' refused (${code}): ${clip(errorMessage(e))}`)
+        return code
+      }
+
+      /** The one answer to a sub or fetch that could not be served, on purpose or
+       *  not. Nothing of a refused sub stays: a re-sub also drops the entry it
+       *  would have replaced, and its queued output. If that cannot be done, the
+       *  client cannot trust the stream, so the socket is closed. */
+      #refuseRead(ws: WebSocket, request: "sub" | "fetch", id: string, e: unknown): void {
+        const code = this.#readError(request, id, e)
+        try {
+          if (request === "sub") {
+            this.#broadcaster.discardSub(ws, id)
+            this.#subs.remove(ws, id)
+            const sid = this.#socketIdFor(ws)
+            if (sid) deletePersistedSub(this.#sql, sid, id)
           }
-          throw e
+          this.#send(ws, { t: "error", request, id, code })
+        } catch (failed) {
+          console.error(`${request} '${clip(id)}': the refusal failed, closing the socket: ${clip(errorMessage(failed))}`)
+          this.#closeSocket(ws, 1011, "a read failed")
         }
       }
 
@@ -1088,71 +1156,48 @@ export function Syncable<Env = unknown, TUser = unknown>() {
               const sid = this.#socketIdFor(ws)
               if (sid) liveIds.add(sid)
             }
-            sweepOrphanSubs(this.#sql, liveIds)
+            sweepOrphanSockets(this.#sql, liveIds)
           })(),
         )
       }
 
-      /** Full-collection subscribe: emit every current row as a snapshot, then a
-       *  boundary. */
       #handleSub(ws: WebSocket, frame: Extract<ClientFrame, { t: "sub" }>): void {
-        // An id over the limit is refused first, with a `reset` that echoes it
-        // once. No sub can hold such an id, so there is nothing to drop
-        // (ADR-0012 amendment 2026-11-17). A name over MAX_NAME_BYTES needs no
-        // check of its own: no collection can have it, so it is refused below.
-        if (exceedsBytes(frame.subId, MAX_ID_BYTES)) {
-          console.error(`sub '${clip(frame.subId)}' refused: id over ${MAX_ID_BYTES} bytes`)
-          this.#send(ws, { t: "reset", sub: frame.subId })
-          return
+        try {
+          this.#serveSub(ws, frame)
+        } catch (e) {
+          this.#refuseRead(ws, "sub", frame.subId, e)
         }
-        const coll = this.#registry.collections.get(frame.collection)
-        if (!coll) {
-          // Unknown collection: drop the subscriber's view. Richer sub-error
-          // signalling is deferred; for now reset is the honest minimum.
-          this.#refuseSub(ws, frame.subId)
-          return
-        }
+      }
+
+      /** Register the subscription, then emit its rows as a snapshot (or a
+       *  catch-up) and a boundary. Throws if it cannot be served. */
+      #serveSub(ws: WebSocket, frame: Extract<ClientFrame, { t: "sub" }>): void {
+        refuseLongId(frame.subId)
+        const coll = this.#collection(frame.collection)
 
         // Per-socket subscription cap (ADR-0012). A re-sub on an existing subId
         // replaces the old entry (SubscriptionRegistry.add semantics) — count
         // only new subIds against the cap.
-        const existingCount = this.#subs.countFor(ws)
         const existingSub = this.#subs.forWs(ws).find((s) => s.subId === frame.subId)
-        if (!existingSub && existingCount >= this.maxSubsPerSocket) {
-          console.error(`sub '${clip(frame.subId)}' refused: maxSubsPerSocket (${this.maxSubsPerSocket}) reached`)
-          this.#refuseSub(ws, frame.subId)
-          return
+        if (!existingSub && this.#subs.countFor(ws) >= this.maxSubsPerSocket) {
+          throw new ReadRefusal("LIMIT", `maxSubsPerSocket (${this.maxSubsPerSocket}) reached`)
         }
         // Lower where/orderBy/limit/offset into SQLite. An un-lowerable predicate
         // (outside the supported floor, or over one of SQLite's limits) is
         // rejected, not silently full-scanned.
-        let query: { sql: string; params: Array<unknown>; columns: Array<string> }
-        try {
-          query = compileSubsetQuery(frame.collection, {
-            pk: coll.pk,
-            where: frame.where,
-            orderBy: frame.orderBy,
-            limit: frame.limit,
-            offset: frame.offset,
-          })
-          this.#refuseUnknownColumns(coll.table, query.columns)
-        } catch (e) {
-          if (e instanceof UnsupportedPredicateError) {
-            console.error(`sub '${clip(frame.subId)}' on '${clip(frame.collection)}' rejected: ${clip(e.message)}`)
-            this.#refuseSub(ws, frame.subId)
-            return
-          }
-          throw e
-        }
+        const query = compileSubsetQuery(frame.collection, {
+          pk: coll.pk,
+          where: frame.where,
+          orderBy: frame.orderBy,
+          limit: frame.limit,
+          offset: frame.offset,
+        })
+        this.#refuseUnknownColumns(coll.table, query.columns)
         // The predicate's stored form (`_sync_subs.where_ir`) must fit SQLite's
         // value cap too: tagged values (Dates, bigints) can make it far larger
         // than the compiled query's own parameters.
         const whereIr = encodeWhere(frame.where)
-        if (whereIr !== null && valueTooLarge(whereIr)) {
-          console.error(`sub '${clip(frame.subId)}' on '${clip(frame.collection)}' rejected: predicate too large to store`)
-          this.#refuseSub(ws, frame.subId)
-          return
-        }
+        if (whereIr !== null && valueTooLarge(whereIr)) throw new ReadRefusal("LIMIT", "predicate too large to store")
 
         // C1′ (ADR-0011, generalizing ADR-0002 C1): what follows is a synchronous
         // cursor-advancing emission — a snapshot's `snap-end` or a catch-up's
@@ -1162,34 +1207,12 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // before the tick loses the write (reconnect resumes past it).
         this.#broadcaster.flushOne(ws)
 
-        // Registering compiles the predicate in @tanstack/db's evaluator. If the
-        // predicate is outside the JS floor (e.g. an operator the SQL floor somehow
-        // let through), that throws UnsupportedPredicateError — reject with `reset`
-        // rather than letting it escape uncaught and hang the client (ADR-0013).
-        let sub: Sub
-        try {
-          sub = this.#subs.add(ws, frame.subId, frame.collection, frame.where)
-        } catch (e) {
-          if (e instanceof UnsupportedPredicateError) {
-            console.error(`sub '${clip(frame.subId)}' on '${clip(frame.collection)}' rejected: ${clip(e.message)}`)
-            this.#refuseSub(ws, frame.subId)
-            return
-          }
-          throw e
-        }
+        const sub = this.#subs.add(ws, frame.subId, frame.collection, frame.where)
         // Write through (ADR-0019): the accepted sub becomes durable, so a
         // hibernation wake can restore it onto the surviving socket. Only
         // after `add` succeeds — a rejected predicate must not persist.
-        {
-          const sid = this.#socketIdFor(ws)
-          try {
-            if (sid) persistSub(this.#sql, sid, frame.subId, frame.collection, whereIr)
-          } catch (e) {
-            if (!isSqliteLimitError(e)) throw e
-            this.#refuseOverLimit(ws, frame, e)
-            return
-          }
-        }
+        const sid = this.#socketIdFor(ws)
+        if (sid) persistSub(this.#sql, sid, frame.subId, frame.collection, whereIr)
         const seq = String(currentSeq(this.#sql))
 
         // Reconnect catch-up: a `since` cursor asks for changes after that point
@@ -1212,16 +1235,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
 
         // Every row is read before this sub's first frame (the fallback's `reset`
-        // included), so a read that throws has sent the client nothing to undo
-        // (a reset before `snap-end` is taken as holding no rows, ADR-0023 D5).
-        let rows: Array<Record<string, SqlStorageValue>>
-        try {
-          rows = Array.from(this.#sql.exec(query.sql, ...query.params)) as Array<Record<string, SqlStorageValue>>
-        } catch (e) {
-          if (!isSqliteLimitError(e)) throw e
-          this.#refuseOverLimit(ws, frame, e)
-          return
-        }
+        // included), so a read that throws has sent the client nothing to undo.
+        const rows = Array.from(this.#sql.exec(query.sql, ...query.params)) as Array<Record<string, SqlStorageValue>>
         if (since > 0) this.#send(ws, { t: "reset", sub: frame.subId })
         for (const row of rows) {
           this.#send(ws, { t: "snap", sub: frame.subId, key: row[coll.pk], row, seq })
@@ -1246,28 +1261,6 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           }
           if (!columns.has(name)) throw new UnsupportedPredicateError(`column '${name}' is not in table '${table}'`)
         }
-      }
-
-      /** The backstop behind the compiler's limit checks (ADR-0012 amendment
-       *  2026-11-17): SQLite rejected one of this sub's statements for one of its
-       *  limits. That is deterministic for a given statement and schema, so it is
-       *  a refusal. */
-      #refuseOverLimit(ws: WebSocket, frame: Extract<ClientFrame, { t: "sub" }>, e: unknown): void {
-        console.error(
-          `sub '${clip(frame.subId)}' on '${clip(frame.collection)}' refused at a SQLite limit: ${clip(errorMessage(e))}`,
-        )
-        this.#refuseSub(ws, frame.subId)
-      }
-
-      /** Refuse a sub on purpose with `reset`. Nothing of the subId stays
-       *  registered: a re-sub also drops the entry it would have replaced, in
-       *  memory and durably, since the client now holds that subId as reset
-       *  (ADR-0012 amendment 2026-11-17). */
-      #refuseSub(ws: WebSocket, subId: string): void {
-        this.#subs.remove(ws, subId)
-        const sid = this.#socketIdFor(ws)
-        if (sid) deletePersistedSub(this.#sql, sid, subId)
-        this.#send(ws, { t: "reset", sub: subId })
       }
 
       /** Windowed catch-up: the latest op per changed key since `since`, resolved
@@ -1369,3 +1362,17 @@ function clip(s: string): string {
  *  over it is refused with its own reply, and nothing is stored (ADR-0012
  *  amendment 2026-11-17). */
 const MAX_ID_BYTES = 256
+
+/** A read refused on purpose. The client gets the code, the log the detail. */
+class ReadRefusal extends Error {
+  constructor(
+    readonly code: ReadErrorCode,
+    detail: string,
+  ) {
+    super(detail)
+  }
+}
+
+function refuseLongId(id: string): void {
+  if (exceedsBytes(id, MAX_ID_BYTES)) throw new ReadRefusal("LIMIT", `id over ${MAX_ID_BYTES} bytes`)
+}

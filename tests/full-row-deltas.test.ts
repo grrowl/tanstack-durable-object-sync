@@ -3,6 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // Issue #28 part (a), bugbash G28a. Characterization, not the wire contract
 // (`d.cols` is typed as a partial patch and the client merges it as one):
@@ -38,7 +39,7 @@ async function setup(room: string): Promise<{ ws: WebSocket; frames: Array<Frame
   })
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket!
-  ws.accept()
+  await sayHello(ws)
   const frames: Array<Frame> = []
   ws.addEventListener("message", (e) => {
     frames.push({ f: codec.decode(e.data as ArrayBuffer) as ServerFrame, bytes: (e.data as ArrayBuffer).byteLength })

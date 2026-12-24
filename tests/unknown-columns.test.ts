@@ -1,8 +1,8 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { UnsupportedPredicateError } from "../src/server/sql-compiler.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY (ADR-0013 amendment 2026-11-17, unknown columns): the compiler writes a
 // column as a double quoted name, and SQLite reads a double quoted name that
@@ -39,7 +39,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -65,26 +65,28 @@ function exchange(ws: WebSocket, f: Sent, done: (x: Frame) => boolean): Promise<
 /** The rows a sub's snapshot sent, and the frame that ended it. */
 async function sub(ws: WebSocket, body: Sent): Promise<{ keys: Array<string>; end: string }> {
   const frames = await exchange(ws, { t: "sub", subId: "s1", collection: "messages", ...body }, (x) =>
-    x.sub === "s1" && (x.t === "snap-end" || x.t === "reset" || x.t === "uptodate"),
+    x.t === "error" || (x.sub === "s1" && (x.t === "snap-end" || x.t === "uptodate")),
   )
-  const mine = frames.filter((x) => x.sub === "s1")
-  return { keys: mine.filter((x) => x.t === "snap" || x.t === "d").map((x) => x.key!), end: mine.at(-1)!.t }
+  const last = frames.at(-1)!
+  if (last.t === "error") expect(last).toMatchObject({ request: "sub", id: "s1" })
+  const keys = frames.filter((x) => x.sub === "s1" && (x.t === "snap" || x.t === "d")).map((x) => x.key!)
+  return { keys, end: last.t === "error" ? last.code : last.t }
 }
 
-async function fetchPage(ws: WebSocket, body: Sent): Promise<Array<string>> {
-  const frames = await exchange(ws, { t: "fetch", fetchId: "f1", collection: "messages", ...body }, (x) => x.fetchId === "f1")
-  return frames.at(-1)!.rows!.map((r) => r.id)
+async function fetchPage(ws: WebSocket, body: Sent): Promise<Array<string> | string> {
+  const frames = await exchange(ws, { t: "fetch", fetchId: "f1", collection: "messages", ...body }, (x) => x.fetchId === "f1" || x.t === "error")
+  const last = frames.at(-1)!
+  if (last.t !== "error") return last.rows!.map((r) => r.id)
+  expect(last).toMatchObject({ request: "fetch", id: "f1" })
+  return last.code
 }
 
 type SnapshotReq = { collection: string; where?: unknown; orderBy?: unknown; limit?: number }
 type Snapshot = { rows: Array<{ id: string }> }
-/** `readSyncSnapshot` on the instance, settled inside it, so a test can check the
- *  error's class (it does not survive the RPC; one case below goes through the stub). */
 function readSyncSnapshot(room: string, req: SnapshotReq): Promise<Snapshot | { error: unknown }> {
   return runInDurableObject(stubFor(room), (inst) =>
     (inst as unknown as { readSyncSnapshot: (r: SnapshotReq, request: Request) => Promise<Snapshot> })
-      .readSyncSnapshot(req, new Request("https://example.com/ssr"))
-      .catch((error: unknown) => ({ error })),
+      .readSyncSnapshot(req, new Request("https://example.com/ssr")),
   )
 }
 const snapshotIds = async (room: string, req: SnapshotReq): Promise<Array<string>> =>
@@ -121,11 +123,11 @@ describe("a query naming a column the table does not have is refused", () => {
 
   for (const shape of SHAPES) {
     const { name: _n, column, ...query } = shape
-    it(`sub, ${shape.name}: reset, nothing registered, logged`, async () => {
+    it(`sub, ${shape.name}: UNSUPPORTED_QUERY, nothing registered, logged`, async () => {
       const room = `unk-sub-${crypto.randomUUID()}`
       await seeded(room)
       const ws = await openWs(room)
-      expect(await sub(ws, query)).toEqual({ keys: [], end: "reset" })
+      expect(await sub(ws, query)).toEqual({ keys: [], end: "UNSUPPORTED_QUERY" })
       expect(lines.some((l) => l.includes(`'${column}'`))).toBe(true)
       // Nothing registered: a later insert sends this sub no delta (deltas for this
       // socket flush before `committed`, ADR-0002 C1), and nothing was persisted.
@@ -142,21 +144,20 @@ describe("a query naming a column the table does not have is refused", () => {
       ws.close()
     })
 
-    it(`fetch, ${shape.name}: an empty page, logged`, async () => {
+    it(`fetch, ${shape.name}: UNSUPPORTED_QUERY, logged`, async () => {
       const room = `unk-fetch-${crypto.randomUUID()}`
       await seeded(room)
       const ws = await openWs(room)
-      expect(await fetchPage(ws, query)).toEqual([])
+      expect(await fetchPage(ws, query)).toBe("UNSUPPORTED_QUERY")
       expect(lines.some((l) => l.includes(`'${column}'`))).toBe(true)
       ws.close()
     })
 
-    it(`readSyncSnapshot, ${shape.name}: throws`, async () => {
+    it(`readSyncSnapshot, ${shape.name}: UNSUPPORTED_QUERY, logged`, async () => {
       const room = `unk-snap-${crypto.randomUUID()}`
       await seeded(room)
-      const { error } = (await readSyncSnapshot(room, { collection: "messages", ...query })) as { error: Error }
-      expect(error).toBeInstanceOf(UnsupportedPredicateError)
-      expect(error.message).toContain(`'${column}'`)
+      expect(await readSyncSnapshot(room, { collection: "messages", ...query })).toEqual({ error: "UNSUPPORTED_QUERY" })
+      expect(lines.some((l) => l.includes(`'${column}'`))).toBe(true)
     })
   }
 
@@ -164,7 +165,7 @@ describe("a query naming a column the table does not have is refused", () => {
     const room = `unk-since-${crypto.randomUUID()}`
     await seeded(room)
     const ws = await openWs(room)
-    expect(await sub(ws, { where: fn("eq", ref("nope"), val("nope")), since: "1" })).toEqual({ keys: [], end: "reset" })
+    expect(await sub(ws, { where: fn("eq", ref("nope"), val("nope")), since: "1" })).toEqual({ keys: [], end: "UNSUPPORTED_QUERY" })
     ws.close()
   })
 
@@ -180,23 +181,20 @@ describe("a query naming a column the table does not have is refused", () => {
       const room = `unk-cursor-${crypto.randomUUID()}`
       await seeded(room)
       const ws = await openWs(room)
-      expect(await fetchPage(ws, { orderBy: by("body"), limit: 2, cursor })).toEqual([])
+      expect(await fetchPage(ws, { orderBy: by("body"), limit: 2, cursor })).toBe("UNSUPPORTED_QUERY")
       expect(lines.some((l) => l.includes("'nope'"))).toBe(true)
       ws.close()
     })
   }
 
-  it("readSyncSnapshot over the RPC stub: the caller gets a plain Error, its message naming the class", async () => {
+  it("readSyncSnapshot over the RPC stub: the caller gets the code, and no detail", async () => {
     const room = `unk-rpc-${crypto.randomUUID()}`
     await seeded(room)
     const stub = stubFor(room) as unknown as {
       readSyncSnapshot: (r: SnapshotReq, request: Request) => Promise<Snapshot>
     }
     const req = { collection: "messages", where: fn("eq", ref("nope"), val("nope")) }
-    const error = await stub.readSyncSnapshot(req, new Request("https://example.com/ssr")).catch((e: unknown) => e)
-    expect(error).toBeInstanceOf(Error)
-    expect(error).not.toBeInstanceOf(UnsupportedPredicateError) // the class does not survive the RPC
-    expect((error as Error).message).toMatch(/^UnsupportedPredicateError: column 'nope' is not in table 'messages'/)
+    expect(await stub.readSyncSnapshot(req, new Request("https://example.com/ssr"))).toEqual({ error: "UNSUPPORTED_QUERY" })
   })
 
   it("the log line clips a long column name", async () => {
@@ -204,8 +202,8 @@ describe("a query naming a column the table does not have is refused", () => {
     await seeded(room)
     const ws = await openWs(room)
     const long = "n".repeat(5_000) // under the statement length cap, over the clip
-    expect(await sub(ws, { where: fn("eq", ref(long), val("x")) })).toEqual({ keys: [], end: "reset" })
-    expect(await fetchPage(ws, { orderBy: by(long) })).toEqual([])
+    expect(await sub(ws, { where: fn("eq", ref(long), val("x")) })).toEqual({ keys: [], end: "UNSUPPORTED_QUERY" })
+    expect(await fetchPage(ws, { orderBy: by(long) })).toBe("UNSUPPORTED_QUERY")
     ws.close()
     expect(lines.length).toBeGreaterThanOrEqual(2)
     expect(lines.filter((l) => l.length > 2000).map((l) => l.length)).toEqual([])
@@ -250,7 +248,7 @@ describe("columns the table does have still work", () => {
 // `sub` frame, so the frame's checks do not run. A restored predicate naming a
 // column the table no longer has is handled like one that no longer compiles:
 // the socket closes with 1011 and its rows go, so the client reconnects and its
-// re-sent `sub` is refused with `reset` above.
+// re-sent `sub` is refused as above.
 describe("restore after a column was dropped", () => {
   it("closes the socket (1011) and drops its persisted subs", async () => {
     const room = `unk-restore-${crypto.randomUUID()}`

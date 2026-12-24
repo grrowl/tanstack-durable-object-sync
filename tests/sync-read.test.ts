@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: subscribe is the read half of the inversion — a client must receive the
 // authoritative current state as a snapshot, terminated by an explicit boundary
@@ -17,7 +18,7 @@ async function openWs(path: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -74,11 +75,11 @@ describe("read path: subscribe -> snapshot (M3)", () => {
     ws.close()
   })
 
-  it("subscribing to an unknown collection fails safe with reset", async () => {
+  it("subscribing to an unknown collection is answered with an error", async () => {
     const ws = await openWs("/sync/read-unknown")
     ws.send(codec.encode(sub("s1", "nonexistent")))
-    const frames = await collectUntil(ws, (f) => f.t === "reset")
-    expect(frames).toEqual([{ t: "reset", sub: "s1" }])
+    const frames = await collectUntil(ws, (f) => f.t === "error")
+    expect(frames).toEqual([{ t: "error", request: "sub", id: "s1", code: "UNKNOWN_COLLECTION" }])
     ws.close()
   })
 })

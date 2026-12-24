@@ -120,7 +120,7 @@ function recorded(room: string, before?: (req: ReadReq, done: ReadonlyArray<Read
     read: async (req) => {
       await before?.(req, reads)
       const res = await read(req)
-      reads.push({ ...req, rows: res.rows.length })
+      reads.push({ ...req, rows: "rows" in res ? res.rows.length : 0 })
       return res
     },
   })
@@ -339,7 +339,7 @@ describe("on-demand reads during SSR are answered", () => {
 // The transport alone: what each fetch shape asks the reader.
 describe("SsrSnapshotTransport.fetch", () => {
   const none = () => {}
-  const handler = { onSnap: none, onSnapEnd: none, onDelta: none, onUptodate: none, onReset: none }
+  const handler = { onSnap: none, onSnapEnd: none, onDelta: none, onUptodate: none, onReset: none, onError: none }
 
   it("answers a cursor-less fetch with one read; its position joins the render's min cursor", async () => {
     const reads: Array<ReadReq> = []
@@ -350,7 +350,8 @@ describe("SsrSnapshotTransport.fetch", () => {
         return { rows: [{ id: `r${reads.length}`, body: "keep" }], cursor: cursors[reads.length - 1]! }
       },
     })
-    await transport.subscribe("s", "messages", handler)
+    transport.subscribe("s", "messages", handler)
+    await new Promise((r) => setTimeout(r, 0))
     expect(transport.appliedCursor).toBe("9")
     const where = eq({ __ref: true } as never, "keep") // a class instance: must reach the reader clone-safe
     const rows = await transport.fetch({ t: "fetch", fetchId: "f", collection: "messages", where: where as never, limit: 3 })
@@ -416,5 +417,19 @@ describe("SsrSnapshotTransport.fetch", () => {
   it("writes still fail loud", async () => {
     const transport = new SsrSnapshotTransport<Api>({ read: async () => ({ rows: [], cursor: "1" }) })
     await expect(transport.sendMut({ t: "mut", txId: "t", collection: "messages", ops: [] })).rejects.toThrow(SsrReadOnlyError)
+  })
+
+  it("a read the server refuses, or never answers, fails the render with the socket's own error", async () => {
+    const room = `ssrt-refused-${crypto.randomUUID()}`
+    await seed(room, [["a", "hi"]])
+    const refused = createCollection(
+      doCollectionOptions({ transport: new SsrSnapshotTransport<Api>({ read: makeRead(room) }), table: "nope" as "messages", getKey: (r) => r.id }),
+    )
+    await expect(refused.preload()).rejects.toMatchObject({ name: "ReadRejectedError", code: "UNKNOWN_COLLECTION" })
+
+    const silent = new SsrSnapshotTransport<Api>({ read: () => new Promise(() => {}), timeoutMs: 30 })
+    const waiting = createCollection(doCollectionOptions({ transport: silent, table: "messages", getKey: (r) => r.id }))
+    await expect(waiting.preload()).rejects.toThrow(/no answer within 30 ms/)
+    await expect(silent.fetch({ t: "fetch", fetchId: "f", collection: "messages" })).rejects.toThrow(/no answer within 30 ms/)
   })
 })

@@ -15,6 +15,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 
@@ -23,7 +24,7 @@ async function openWs(path: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -141,7 +142,7 @@ describe("wire-hardening (ADR-0012)", () => {
     ws.close()
   })
 
-  it("subscription cap: third sub on 2-cap DO → reset; first two subs still receive deltas", async () => {
+  it("subscription cap: third sub on 2-cap DO → LIMIT error; first two subs still receive deltas", async () => {
     // LimitsTestDO has maxSubsPerSocket = 2
     const room = "wh-sub-cap"
     const ws = await openWs(`/limits/${room}`)
@@ -154,12 +155,10 @@ describe("wire-hardening (ADR-0012)", () => {
     send(ws, { t: "sub", subId: "cap-s2", collection: "messages" })
     await collectUntil(ws, (f) => f.t === "snap-end")
 
-    // Third sub — over the cap; should get reset.
+    // Third sub — over the cap.
     send(ws, { t: "sub", subId: "cap-s3", collection: "messages" })
-    const capFrames = await collectUntil(ws, (f) => f.t === "reset" || f.t === "snap-end", 2000)
-    const reset = capFrames.find((f) => f.t === "reset") as Extract<ServerFrame, { t: "reset" }> | undefined
-    expect(reset).toBeDefined()
-    expect(reset!.sub).toBe("cap-s3")
+    const capFrames = await collectUntil(ws, (f) => f.t === "error" || f.t === "snap-end", 2000)
+    expect(capFrames).toEqual([{ t: "error", request: "sub", id: "cap-s3", code: "LIMIT" }])
 
     // Now insert a row — the first two subs should receive deltas.
     send(ws, {

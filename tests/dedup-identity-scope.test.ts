@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // bugbash L3 — accepted limitation, deferred by ADR-0012 D4 ("Dedup identity
 // binding deferred"; both effects and the reasons are in its amendment of
@@ -24,7 +25,7 @@ const codec = createFrameCodec()
 async function openAs(room: string, user: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket", "x-user": user } })
   const ws = res.webSocket!
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

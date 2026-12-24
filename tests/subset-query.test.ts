@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: subset shaping must run in SQLite end-to-end — a subscription's
 // orderBy/limit/offset shape the snapshot at the source, and an un-lowerable
@@ -13,7 +14,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -86,13 +87,13 @@ describe("subset shaping pushed into SQLite (M6)", () => {
     ws.close()
   })
 
-  it("rejects a subscription whose predicate cannot be lowered (reset)", async () => {
+  it("rejects a subscription whose predicate cannot be lowered", async () => {
     const ws = await openWs("ss-reject")
     // ilike is outside the supported floor.
     const where = { type: "func", name: "ilike", args: [{ type: "ref", path: ["body"] }, { type: "val", value: "x" }] }
     send(ws, { t: "sub", subId: "s1", collection: "messages", where })
-    const frames = await collectUntil(ws, (f) => f.t === "reset")
-    expect(frames).toEqual([{ t: "reset", sub: "s1" }])
+    const frames = await collectUntil(ws, (f) => f.t === "error")
+    expect(frames).toEqual([{ t: "error", request: "sub", id: "s1", code: "UNSUPPORTED_QUERY" }])
     ws.close()
   })
 })

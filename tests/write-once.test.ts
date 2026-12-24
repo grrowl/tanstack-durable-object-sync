@@ -1,8 +1,9 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
-import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 import type { GatedApi, GatedTestDO } from "./test-worker.ts"
 
 // WHY: the client sends a write again when its socket drops, so the object must
@@ -21,7 +22,7 @@ const rows = (room: string) =>
 
 async function openWs(room: string): Promise<WebSocket> {
   const ws = (await SELF.fetch(`https://example.com/gated/${room}`, { headers: { Upgrade: "websocket" } })).webSocket!
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -63,7 +64,7 @@ describe("a mutation and its receipt are one transaction", () => {
 })
 
 describe("a command runs at most once for its txId", () => {
-  it("the object restarts while it awaits: the resend is refused with OUTCOME_UNKNOWN", async () => {
+  it("the object restarts while it awaits: the resend does not run it, and the call ends with an unknown outcome", async () => {
     const room = "once-restart"
     const tag = "once-restart-tag"
     let opens = 0
@@ -75,16 +76,13 @@ describe("a command runs at most once for its txId", () => {
         return (await openWs(room)) as unknown as WebSocketLike
       },
     })
-    const handler: SubHandler = { onSnap() {}, onSnapEnd() {}, onDelta() {}, onUptodate() {}, onReset() {} }
-    await t.subscribe("s1", "gated", handler) // a resend needs a live subscription
-
     const outcome = t.call.append({ tag }).catch((e: unknown) => e)
     await expect.poll(() => parked(room, tag)).toBe(1)
     await runInDurableObject(stub(room), (_i, state) => state.abort("restart")).catch(() => {})
     // A second run would now finish, and add a second row.
     await runInDurableObject(stub(room), (i: GatedTestDO) => i.gateOpen(tag))
 
-    expect(await outcome).toMatchObject({ name: "MutationRejectedError", code: "OUTCOME_UNKNOWN" })
+    expect(await outcome).toMatchObject({ name: "ConnectionLostError", message: expect.stringMatching(/may have run in part/) })
     expect(opens).toBe(2)
     expect(await rows(room)).toEqual([{ body: tag }])
     t.close()

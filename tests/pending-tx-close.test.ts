@@ -9,27 +9,22 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { answersHello } from "./hello.ts"
 
-// WHY (issue #39 / ADR-0021): an in-flight mut/call whose socket drops
-// UNEXPECTEDLY must not be abandoned to its generic 5s confirmation timeout —
-// server-side, recordTx + broadcast run BEFORE the `committed` send, so a drop
-// in that window means the write is already durably committed while the client's
-// optimistic overlay times out and rolls back a write that SUCCEEDED.
+// WHY (issue #39 / ADR-0021, docs/contract.md line 10): an in-flight mut/call
+// whose socket drops UNEXPECTEDLY must not roll back a write that SUCCEEDED:
+// server-side, the receipt is recorded and the deltas are broadcast BEFORE the
+// `committed` send, so a drop in that window means the write is durable.
 //
-// The contract these pin:
-//   - Hold-and-replay (primary): on an unexpected drop with subscriptions active,
-//     the transport reconnects and REPLAYS each in-flight txId; the server's dedup
-//     table answers with the TRUE recorded outcome (committed/rejected). A write
-//     the server committed resolves `committed`, never a timeout rejection.
-//   - Typed fallback: when no reconnect can resolve it (terminal 4xxx close, or no
-//     active subscriptions), the in-flight mut/call settles PROMPTLY with a typed,
-//     distinguishable ConnectionLostError — never the generic timeout.
-//   - Timeout semantics are UNCHANGED for a socket that stays open.
+//   - The transport reconnects and RESENDS each in-flight txId; the server's
+//     dedup table answers with the TRUE recorded outcome (committed/rejected).
+//   - When no answer can come (the transport ended, or the time limit passed) a
+//     sent write settles with ConnectionLostError: the outcome is unknown.
 
 const codec = createFrameCodec()
 
 function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
 }
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -54,7 +49,9 @@ function makeFake(): Fake {
       for (const l of listeners.get(type) ?? []) l(ev)
     },
     ws: {
-      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
+      send: (data) => {
+        if (!answersHello(data, fake.emit)) fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []
@@ -77,19 +74,24 @@ const mut = (txId: string, key: string, body: string): Extract<ClientFrame, { t:
 // --- Transport-level contract (fake sockets, exact timing control) ----------
 
 describe("in-flight mut settlement across an unexpected close (#39) — transport contract", () => {
-  it("drop-before-server-receives with NO subscriptions settles PROMPTLY with a typed ConnectionLostError", async () => {
-    const fake = makeFake()
-    const t = new WebSocketTransport({ url: "wss://x", open: () => fake.ws, timeoutMs: 60_000 })
-
+  it("a drop with NO subscriptions still reconnects, and resends the write", async () => {
+    const fakes: Array<Fake> = []
+    const t = new WebSocketTransport({
+      url: "wss://x",
+      reconnectDelay: () => 5,
+      open: () => {
+        const f = makeFake()
+        fakes.push(f)
+        return f.ws
+      },
+    })
     const p = t.sendMut(mut("T1", "a", "hi")) // no subscriptions registered
-    const outcome = p.then(() => "resolved", (e) => e)
-    await waitFor(() => fake.sent.some((f) => f.t === "mut")) // the frame left
+    await waitFor(() => fakes[0]?.sent.some((f) => f.t === "mut") === true)
 
-    fake.emit("close", { code: 1006 }) // unexpected drop, no subs → no reconnect
-    const r = await outcome
-    // Settled by the drop, NOT the 60s timeout — and typed, not a generic Error.
-    expect(r).toBeInstanceOf(ConnectionLostError)
-    expect(r).not.toBeInstanceOf(MutationRejectedError)
+    fakes[0]!.emit("close", { code: 1006 })
+    await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T1", seq: "1" } as ServerFrame) })
+    await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
 
@@ -105,7 +107,8 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     await waitFor(() => fakes.length === 1)
 
     const p = t.sendMut(mut("T2", "a", "hi"))
@@ -142,7 +145,8 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
     await waitFor(() => fakes.length === 1)
 
     const p = t.sendMut(mut("T3", "a", "hi"))
@@ -157,86 +161,46 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     t.close()
   })
 
-  it("unsubscribing the LAST sub while a reconnect is pending settles the parked mut typed and cancels the reconnect", async () => {
+  it("releasing the last subscription during a reconnect does not give up the write", async () => {
     const fakes: Array<Fake> = []
-    let opens = 0
     const t = new WebSocketTransport({
       url: "wss://x",
-      reconnectDelay: () => 30, // long enough to unsubscribe before it fires
-      timeoutMs: 60_000,
+      reconnectDelay: () => 20,
       open: () => {
-        opens++
         const f = makeFake()
         fakes.push(f)
         return f.ws
       },
     })
-    await t.subscribe("s1", "messages", noopHandler())
-    await waitFor(() => opens === 1)
-
+    t.subscribe("s1", "messages", noopHandler())
     const p = t.sendMut(mut("T5", "a", "hi"))
-    const outcome = p.then(() => "resolved", (e) => e)
-    await waitFor(() => fakes[0]!.sent.some((f) => f.t === "mut" && (f as { txId?: string }).txId === "T5"))
+    await waitFor(() => fakes[0]?.sent.some((f) => f.t === "mut") === true)
 
-    fakes[0]!.emit("close", { code: 1006 }) // parked, reconnect scheduled (30ms)
-    t.unsubscribe("s1") // last sub gone BEFORE the timer fires
-
-    // The parked mut settles typed now — no replay against a subless reconnect.
-    expect(await outcome).toBeInstanceOf(ConnectionLostError)
-    // And the reconnect was cancelled: no second socket ever opens.
-    await new Promise((r) => setTimeout(r, 60))
-    expect(opens).toBe(1)
+    fakes[0]!.emit("close", { code: 1006 })
+    t.unsubscribe("s1")
+    await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
+    expect(fakes[1]!.sent.map((f) => f.t)).toEqual(["mut"]) // and no sub without an owner
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T5", seq: "1" } as ServerFrame) })
+    await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
 
-  it("unsubscribing the last sub while the reconnect HANDSHAKE is already in flight still settles typed and never replays", async () => {
-    const fakes: Array<Fake> = []
-    let releaseSecond: (() => void) | null = null
-    const t = new WebSocketTransport({
-      url: "wss://x",
-      reconnectDelay: () => 5, // let the timer fire, so open() #2 is in flight
-      timeoutMs: 60_000,
-      open: () => {
-        if (fakes.length === 0) {
-          const f = makeFake()
-          fakes.push(f)
-          return f.ws
-        }
-        // Second dial (the reconnect): park it on open() so we can unsubscribe
-        // AFTER the timer fired but BEFORE the socket installs.
-        return new Promise<WebSocketLike>((res) => {
-          const f = makeFake()
-          fakes.push(f)
-          releaseSecond = () => res(f.ws)
-        })
-      },
-    })
-    await t.subscribe("s1", "messages", noopHandler())
-    await waitFor(() => fakes.length === 1)
-
-    const p = t.sendMut(mut("T6", "a", "hi"))
-    const outcome = p.then(() => "resolved", (e) => e)
-    await waitFor(() => fakes[0]!.sent.some((f) => f.t === "mut" && (f as { txId?: string }).txId === "T6"))
-
-    fakes[0]!.emit("close", { code: 1006 }) // park + schedule reconnect
-    await waitFor(() => releaseSecond !== null) // the reconnect handshake is now in flight
-
-    t.unsubscribe("s1") // last sub gone WHILE open() #2 is parked
-    // The parked mut settles typed immediately — it does not wait on the handshake.
-    expect(await outcome).toBeInstanceOf(ConnectionLostError)
-
-    releaseSecond!() // the handshake resolves; the socket may install…
-    await new Promise((r) => setTimeout(r, 20))
-    // …but it MUST NOT resubscribe or replay: no sub frame, no mut frame on it.
-    expect(fakes[1]!.sent.some((f) => f.t === "mut")).toBe(false)
-    expect(fakes[1]!.sent.some((f) => f.t === "sub")).toBe(false)
+  it("with nothing pending, a drop is not followed by a dial", async () => {
+    let opens = 0
+    const fake = makeFake()
+    const t = new WebSocketTransport({ url: "wss://x", reconnectDelay: () => 5, open: () => (opens++, fake.ws) })
+    await t.connect()
+    fake.emit("close", { code: 1006 })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(opens).toBe(1)
     t.close()
   })
 
   it("rejects a CONCURRENT duplicate in-flight txId loud (never corrupts the first waiter)", async () => {
     const fake = makeFake()
     const t = new WebSocketTransport({ url: "wss://x", open: () => fake.ws, timeoutMs: 60_000 })
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
 
     const first = t.sendMut(mut("DUP", "a", "one"))
     await waitFor(() => fake.sent.some((f) => f.t === "mut"))
@@ -251,15 +215,12 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     t.close()
   })
 
-  it("timeout semantics are UNCHANGED for a socket that stays open (generic confirmation timeout, not ConnectionLostError)", async () => {
+  it("no receipt in time, on a socket that stays open, is an unknown outcome too", async () => {
     const fake = makeFake()
     const t = new WebSocketTransport({ url: "wss://x", open: () => fake.ws, timeoutMs: 30 })
-    await t.subscribe("s1", "messages", noopHandler())
-
     const r = await t.sendMut(mut("T4", "a", "hi")).then(() => "resolved", (e) => e)
-    expect(r).toBeInstanceOf(Error)
-    expect(r).not.toBeInstanceOf(ConnectionLostError) // the socket never dropped
-    expect((r as Error).message).toMatch(/confirmation timeout/)
+    expect(r).toBeInstanceOf(ConnectionLostError)
+    expect((r as Error).message).toMatch(/no answer within 30 ms; outcome unknown/)
     t.close()
   })
 })
@@ -340,7 +301,8 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
 
     // Fire the mutation. The server commits + records it, broadcasts the delta,
     // then sends `committed` — which the wrapper swallows.
@@ -380,7 +342,8 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    await t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
+    await t.connect()
 
     // FORBIDDEN body → the server records a rejection; the wrapper swallows it.
     const p = t.sendMut(mut("TR", "row", "FORBIDDEN"))

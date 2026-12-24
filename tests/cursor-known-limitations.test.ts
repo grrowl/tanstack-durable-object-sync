@@ -62,6 +62,7 @@ function rowSink(): { rows: Map<string, unknown>; terminals: Array<string>; hand
         terminals.push("reset")
         rows.clear()
       },
+      onError: (e) => void terminals.push(`error: ${e.message}`),
     },
   }
 }
@@ -86,7 +87,8 @@ describe("single-cursor known limitations", () => {
     })
     try {
       const sink = rowSink()
-      await t.subscribe("s", "messages", sink.handler)
+      t.subscribe("s", "messages", sink.handler)
+      await t.connect()
       await waitFor(() => sink.terminals.includes("snap-end"))
 
       // SIMULATION, not a production path: we cannot make workerd tear the DO
@@ -147,7 +149,8 @@ describe("single-cursor known limitations", () => {
     try {
       const sink = rowSink()
       for (let i = 1; i <= 5; i++) await serverWrite(r, "INSERT INTO messages(id,body) VALUES(?, 'gen1')", `old${i}`)
-      await t.subscribe("s", "messages", sink.handler)
+      t.subscribe("s", "messages", sink.handler)
+      await t.connect()
       await waitFor(() => sink.terminals.includes("snap-end"))
       expect(sink.rows.size).toBe(5)
       const cursor = BigInt(t.appliedCursor)
@@ -204,7 +207,8 @@ describe("single-cursor known limitations", () => {
       await serverWrite(r, "INSERT INTO messages(id,body) VALUES('a', 'x')")
       const sink = rowSink()
       t.seedCursor("5")
-      await t.subscribe("s", "messages", sink.handler, undefined, undefined, undefined, "5")
+      t.subscribe("s", "messages", sink.handler, undefined, undefined, undefined, "5")
+      await t.connect()
       await waitFor(() => sink.terminals.includes("snap-end"))
       expect(sink.terminals).toEqual(["reset", "snap-end"]) // decision 2: right rows on this connection
       expect([...sink.rows.keys()]).toEqual(["a"])

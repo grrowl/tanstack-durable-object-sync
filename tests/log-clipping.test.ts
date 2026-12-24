@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import { whereJustUnderStoredCap } from "./row-over-cap.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: the server's log lines quote strings a client chose (sub ids, fetch ids,
 // collection names, whole malformed frames). Unclipped, any client can make the
@@ -17,7 +18,7 @@ async function openWs(room: string, route = "sync"): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/${route}/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 const send = (ws: WebSocket, f: unknown): void => ws.send(codec.encode(f as ClientFrame))
@@ -61,11 +62,11 @@ describe("log lines clip the strings a client chose", () => {
   it("a refused sub with a long id or a long column name", async () => {
     const ws = await openWs(`clip-sub-${crypto.randomUUID()}`)
     send(ws, { t: "sub", subId: long, collection: "messages", where: fn("ne", ref("body"), val("x")) })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     send(ws, { t: "sub", subId: "s2", collection: "messages", where: fn("eq", ref(`bad-${long}`), val("x")) })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     send(ws, { t: "sub", subId: normal, collection: "messages", where: fn("ne", ref("body"), val("x")) })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     ws.close()
     expect(lines.length).toBeGreaterThanOrEqual(3)
     expect(lines.filter((l) => l.length > CAP).map((l) => l.length)).toEqual([])
@@ -76,7 +77,7 @@ describe("log lines clip the strings a client chose", () => {
   it("a refused fetch with a long id, and a malformed frame", async () => {
     const ws = await openWs(`clip-fetch-${crypto.randomUUID()}`)
     send(ws, { t: "fetch", fetchId: long, collection: "messages", cursor: { whereFrom: null } })
-    await next(ws, (f) => f.t === "page")
+    await next(ws, (f) => f.t === "error")
     // A sub whose subId is not a string: dropped as malformed, logged, no reply.
     send(ws, { t: "sub", subId: 1, collection: long })
     send(ws, { t: "fetch", fetchId: "probe", collection: "messages" })
@@ -101,34 +102,34 @@ describe("log lines clip the strings a client chose", () => {
   it("a sub refused by the SQLite-limit backstop", async () => {
     const ws = await openWs(`clip-backstop-${crypto.randomUUID()}`)
     send(ws, { t: "sub", subId: longest, collection: "messages", where: whereJustUnderStoredCap() })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     ws.close()
-    expectClipped("refused at a SQLite limit")
+    expectClipped("refused (LIMIT)")
   })
 
   it("a fetch refused for its predicate", async () => {
     const ws = await openWs(`clip-fetch-refused-${crypto.randomUUID()}`)
     send(ws, { t: "fetch", fetchId: longest, collection: "messages", where: fn("ne", ref("body"), val("x")) })
-    await next(ws, (f) => f.t === "page")
+    await next(ws, (f) => f.t === "error")
     ws.close()
     expectClipped("operator 'ne' is not supported")
-    expect(lines.some((l) => l.includes(`fetch '${clipped(longest)}' on 'messages' rejected: `))).toBe(true)
+    expect(lines.some((l) => l.includes(`fetch '${clipped(longest)}' refused (UNSUPPORTED_QUERY): `))).toBe(true)
   })
 
   it("a sub refused by the compiler", async () => {
     const ws = await openWs(`clip-sub-compiler-${crypto.randomUUID()}`)
     send(ws, { t: "sub", subId: longest, collection: "messages", where: fn("ne", ref("body"), val("x")) })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     ws.close()
-    expect(lines.some((l) => l.includes(`sub '${clipped(longest)}' on 'messages' rejected: `))).toBe(true)
+    expect(lines.some((l) => l.includes(`sub '${clipped(longest)}' refused (UNSUPPORTED_QUERY): `))).toBe(true)
   })
 
   it("a fetch with a malformed cursor", async () => {
     const ws = await openWs(`clip-fetch-cursor-${crypto.randomUUID()}`)
     send(ws, { t: "fetch", fetchId: longest, collection: "messages", cursor: { whereFrom: null } })
-    await next(ws, (f) => f.t === "page")
+    await next(ws, (f) => f.t === "error")
     ws.close()
-    expect(lines.some((l) => l.includes(`fetch '${clipped(longest)}' on 'messages' rejected: malformed cursor`))).toBe(true)
+    expect(lines.some((l) => l.includes(`fetch '${clipped(longest)}' refused (UNSUPPORTED_QUERY): malformed cursor`))).toBe(true)
   })
 
   it("a mutation refused for its txId", async () => {
@@ -143,7 +144,7 @@ describe("log lines clip the strings a client chose", () => {
   it("a sub whose predicate is too large to store", async () => {
     const ws = await openWs(`clip-store-${crypto.randomUUID()}`)
     send(ws, { t: "sub", subId: longest, collection: "messages", where: fn("in", ref("id"), val(dates(60_000))) })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     ws.close()
     expectClipped("predicate too large to store")
   })
@@ -156,7 +157,7 @@ describe("log lines clip the strings a client chose", () => {
       await next(ws, (f) => f.t === "snap-end")
     }
     send(ws, { t: "sub", subId: longest, collection: "messages" })
-    await next(ws, (f) => f.t === "reset")
+    await next(ws, (f) => f.t === "error")
     ws.close()
     expectClipped("maxSubsPerSocket")
   })

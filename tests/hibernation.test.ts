@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import { encode as encodeValue } from "../src/wire/codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: hibernatable WebSockets SURVIVE a Durable Object eviction — that is the
 // entire point of the hibernation API (ADR-0001 D13). The client therefore
@@ -27,6 +28,13 @@ async function openWs(path: string, headers: Record<string, string> = {}): Promi
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
+  await sayHello(ws)
+  return ws
+}
+
+/** A socket of the host framework, which does not speak our protocol. */
+async function openHostWs(path: string): Promise<WebSocket> {
+  const ws = (await SELF.fetch(`https://example.com${path}`, { headers: { Upgrade: "websocket" } })).webSocket!
   ws.accept()
   return ws
 }
@@ -161,7 +169,7 @@ describe("subscriptions survive hibernation wake", () => {
     const room = "hib-cohosted"
     const stub = env.HOST_DO.get(env.HOST_DO.idFromName(room))
 
-    const hostWs = await openWs(`/host/${room}/_host`)
+    const hostWs = await openHostWs(`/host/${room}/_host`)
     let hostGot = 0
     hostWs.addEventListener("message", () => {
       hostGot += 1
@@ -204,10 +212,9 @@ describe("subscriptions survive hibernation wake", () => {
   // Reconcile-on-restore (ADR-0019 D3, codex review): a durable row whose
   // collection is not in the compiled schema (an older build persisted it,
   // then the schema dropped the collection) must NOT restore into a zombie
-  // sub that no drain will ever service. The client gets a `reset` (truncate
-  // is the correct terminal state — the collection is gone), the row is
-  // deleted, and healthy subs on the same socket are untouched.
-  it("resets a restored sub whose collection left the schema; healthy subs unaffected", async () => {
+  // sub that no drain will ever service. The client gets the error an
+  // unknown collection gets, the row is deleted, and healthy subs on the same socket are untouched.
+  it("ends a restored sub whose collection left the schema; healthy subs unaffected", async () => {
     const room = "hib-absent-collection"
     const stub = env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
 
@@ -229,8 +236,8 @@ describe("subscriptions survive hibernation wake", () => {
     await evictDurableObject(stub)
 
     // Wake the DO; restore + reconcile run in the constructor. Expect the
-    // ghost sub's reset on the surviving socket…
-    const resetP = collectUntil(wsA, (f) => f.t === "reset" && f.sub === "s-ghost", 3000)
+    // ghost sub's error on the surviving socket…
+    const ghostP = collectUntil(wsA, (f) => f.t === "error" && f.id === "s-ghost" && f.code === "UNKNOWN_COLLECTION", 3000)
     const wsB = await openWs(`/sync/${room}`)
     send(wsB, {
       t: "mut",
@@ -238,7 +245,7 @@ describe("subscriptions survive hibernation wake", () => {
       collection: "messages",
       ops: [{ type: "insert", key: "g", cols: { id: "g", body: "after ghost" } }],
     })
-    await resetP
+    await ghostP
     // …while the healthy sub still delivers, and the ghost row is gone.
     await collectUntil(wsA, (f) => f.t === "d" && f.key === "g", 3000)
     const ghostRows = await runInDurableObject(stub, (_i, s) =>
@@ -250,10 +257,8 @@ describe("subscriptions survive hibernation wake", () => {
     wsB.close(1000, "done")
   })
 
-  // Uncompilable restored predicate (ADR-0019 D3, codex review): `reset` would
-  // strand the query — the client's onReset truncates but never re-subscribes,
-  // while its cursor keeps advancing. The server must instead CLOSE the socket
-  // (non-terminal code): reconnect machinery re-subscribes everything
+  // Uncompilable restored predicate (ADR-0019 D3, codex review): the server
+  // closes the socket (non-terminal code): reconnect machinery re-subscribes everything
   // recoverable and routes the bad predicate through the normal, app-visible
   // sub rejection. Pinned with the ADR-0013 `ne` operator, which the evaluator
   // floor rejects.

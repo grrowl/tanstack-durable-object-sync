@@ -5,13 +5,11 @@ import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { TestApi } from "./test-worker.ts"
 
-// WHY (ADR-0028): a collection whose first connect fails must say so. Its
-// `preload()` rejects with the cause instead of waiting forever on a server
-// that is not there. The adapter reports this through the `fail` sync control,
-// which ends the sync run.
-//
-// A failed collection must also be recoverable once the server is reachable,
-// through the call upstream gives an app for it: `reload()`.
+// WHY (docs/contract.md lines 1 and 14): a first load ends, with its rows or with
+// an error. A failed dial is retried, so a short outage at page load costs a wait
+// and nothing else. An outage longer than the time limit rejects the load with the
+// cause, and the app starts again: `reload()` for a collection, a new query for an
+// on-demand one.
 
 const room = (tag: string): string => `fcf-${tag}-${crypto.randomUUID()}`
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -20,10 +18,11 @@ interface Dial {
   down: boolean
 }
 /** A real transport to the DO whose dial fails while `dial.down`. */
-function transportFor(r: string, dial: Dial): WebSocketTransport<TestApi> {
+function transportFor(r: string, dial: Dial, timeoutMs = 5_000): WebSocketTransport<TestApi> {
   return new WebSocketTransport<TestApi>({
     url: `https://example.com/sync/${r}`,
     reconnectDelay: () => 5,
+    timeoutMs,
     open: async () => {
       if (dial.down) throw new Error("dial failed: server unreachable")
       const res = await SELF.fetch(`https://example.com/sync/${r}`, { headers: { Upgrade: "websocket" } })
@@ -51,24 +50,53 @@ function within<T>(p: Promise<T>, ms = 1500): Promise<T> {
   return Promise.race([p, sleep(ms).then(() => Promise.reject(new Error(`still pending after ${ms} ms`)))])
 }
 
-describe("a failed first connect fails the collection's first load", () => {
+describe("a server that is unreachable at the first load", () => {
+  const collection = (t: WebSocketTransport<TestApi>, syncMode: "eager" | "on-demand") =>
+    createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id, syncMode }))
+  const query = (messages: ReturnType<typeof collection>) =>
+    createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "hi")))
+
   for (const syncMode of ["eager", "on-demand"] as const) {
-    it(`${syncMode}: preload() rejects with the cause, and a reload recovers once the server is reachable`, async () => {
-      const r = await seededRoom(syncMode)
+    it(`${syncMode}: a load that waited out a short outage gets its rows`, async () => {
       const dial: Dial = { down: true }
-      const t = transportFor(r, dial)
-      const messages = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id, syncMode }))
-
-      await expect(within(messages.preload())).rejects.toThrow("dial failed: server unreachable")
-      expect(messages.status).toBe("error")
-
+      const t = transportFor(await seededRoom(syncMode), dial)
+      const hi = query(collection(t, syncMode))
+      const loaded = hi.preload()
+      await sleep(40) // several dials have failed
+      expect(hi.status).toBe("loading")
       dial.down = false
-      await within(messages.reload())
-      expect(messages.status).toBe("ready")
-      const hi = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "hi")))
-      await within(hi.preload())
+      await within(loaded)
       expect(hi.get("seed")).toMatchObject({ id: "seed", body: "hi" })
       t.close()
     })
   }
+
+  it("eager: past the time limit preload() rejects with the cause, and reload() recovers", async () => {
+    const dial: Dial = { down: true }
+    const t = transportFor(await seededRoom("eager-limit"), dial, 500)
+    const messages = collection(t, "eager")
+    await expect(within(messages.preload())).rejects.toThrow(/no answer within 500 ms.*dial failed: server unreachable/)
+    expect(messages.status).toBe("error")
+
+    dial.down = false
+    await within(messages.reload())
+    expect(messages.get("seed")).toMatchObject({ id: "seed", body: "hi" })
+    t.close()
+  })
+
+  it("on-demand: past the time limit the query fails with the cause, and a new query loads", async () => {
+    const dial: Dial = { down: true }
+    const t = transportFor(await seededRoom("od-limit"), dial, 500)
+    const messages = collection(t, "on-demand")
+    await within(messages.preload()) // usable with no socket: its queries wait for their own rows
+    const failed = query(messages)
+    await expect(within(failed.preload())).rejects.toThrow(/dial failed: server unreachable/)
+    expect(messages.health.hasErrors).toBe(false)
+
+    dial.down = false
+    const hi = query(messages) // the same request: the failed load was not kept
+    await within(hi.preload())
+    expect(hi.get("seed")).toMatchObject({ id: "seed", body: "hi" })
+    t.close()
+  })
 })

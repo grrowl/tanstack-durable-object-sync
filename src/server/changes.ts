@@ -36,6 +36,8 @@ export function initSchema(sql: SqlStorage): void {
             )`)
   sql.exec(`CREATE INDEX IF NOT EXISTS _sync_changes_tbl_seq ON _sync_changes(tbl, seq)`)
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_meta (k TEXT PRIMARY KEY, v TEXT)`)
+  // The log's id: made once with the storage, never per wake.
+  sql.exec("INSERT OR IGNORE INTO _sync_meta(k,v) VALUES('log_id', ?)", crypto.randomUUID())
   // Mutation/command dedup (exactly-once under retry). See dedup.ts.
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_seen_tx (
               tx_id      TEXT PRIMARY KEY,
@@ -57,6 +59,9 @@ export function initSchema(sql: SqlStorage): void {
   // eviction while the in-memory registry does not; these rows let the wake
   // restore re-associate subscriptions with surviving sockets. SQL lives in
   // subscriptions.ts.
+  // `_sync_sockets` holds one row per live socket that has said hello, for the
+  // same reason.
+  sql.exec(`CREATE TABLE IF NOT EXISTS _sync_sockets (socket_id TEXT PRIMARY KEY)`)
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_subs (
               socket_id  TEXT NOT NULL,
               sub_id     TEXT NOT NULL,
@@ -285,6 +290,11 @@ export function compactChanges(sql: SqlStorage): void {
 export function pruneChanges(sql: SqlStorage, olderThanMs: number | null, nowMs: number): void {
   if (olderThanMs === null) return
   sql.exec("DELETE FROM _sync_changes WHERE ts < ?", nowMs - olderThanMs)
+}
+
+/** The id of this object's log. */
+export function logId(sql: SqlStorage): string {
+  return sql.exec<{ v: string }>("SELECT v FROM _sync_meta WHERE k='log_id'").one().v
 }
 
 /** The "highest seq we've broadcast" watermark. */

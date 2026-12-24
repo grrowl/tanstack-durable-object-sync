@@ -7,29 +7,17 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame } from "../src/wire/frames.ts"
+import { answersHello } from "./hello.ts"
 
-// WHY (issues #37 / #38, ADR-0020): the connect/close boundary is the client's
-// most race-prone seam. Two defects live in the same in-flight-open window:
-//
-//   #37 — connect() could RESOLVE having adopted no socket (the epoch-discard
-//         `return`). Its caller (subscribe/sendMut/fetch) then sent on a null
-//         socket and threw, floating an unhandled rejection and leaving the
-//         collection silently empty. And `intentionallyClosed` latched forever:
-//         a transport revived by a later connect() (connection pools do this)
-//         lost auto-reconnect AND onClosed delivery.
-//
-//   #38 — close() could not abort a socket whose open() was still in flight:
-//         `this.ws` was null, so `this.ws?.close()` was a no-op, and a handshake
-//         that never resolved leaked a CONNECTING socket forever.
-//
-// The contract these pin: connect() never resolves disconnected (it re-dials
-// under revival or rejects TransportClosedError), dialing clears the latch, and
-// close() aborts an in-flight handshake via the AbortSignal handed to open().
+// WHY (docs/contract.md, "Connection"): the connect/close boundary is the client's
+// most race-prone seam. `connect()` never resolves without a socket that said
+// hello, `close()` is final, and it aborts a handshake that is still in flight
+// (issue #38) through the AbortSignal handed to `open`.
 
 const codec = createFrameCodec()
 
 function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
 }
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -54,7 +42,9 @@ function makeFake(): Fake {
       for (const l of listeners.get(type) ?? []) l(ev)
     },
     ws: {
-      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
+      send: (data) => {
+        if (!answersHello(data, fake.emit)) fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []
@@ -76,13 +66,13 @@ describe("connect() contract — never resolves disconnected (#37)", () => {
       open: () => new Promise<WebSocketLike>((res) => (release = () => res(fake.ws))),
     })
 
-    const sub = t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", noopHandler())
     await waitFor(() => release !== null)
     // Handshake still in flight: no frame has escaped.
     expect(fake.sent.length).toBe(0)
 
     release!() // the socket finally opens
-    await sub
+    await t.connect()
     // The frame LANDS on the socket that finally opened — not thrown into the void.
     expect(fake.sent.some((f) => f.t === "sub" && (f as { subId?: string }).subId === "s1")).toBe(true)
     t.close()
@@ -125,88 +115,6 @@ describe("connect() contract — never resolves disconnected (#37)", () => {
     void fake
   })
 
-  it("close() during the first subscribe's handshake, then a fresh connect() revives and lands the sub", async () => {
-    const fakes: Array<Fake> = []
-    const releases: Array<(() => void) | undefined> = []
-    const t = new WebSocketTransport({
-      url: "wss://x",
-      open: (signal) =>
-        new Promise<WebSocketLike>((res, rej) => {
-          const f = makeFake()
-          fakes.push(f)
-          const idx = fakes.length - 1
-          releases[idx] = () => res(f.ws)
-          signal?.addEventListener("abort", () => rej(new TransportClosedError()), { once: true })
-        }),
-    })
-
-    const sub1 = t.subscribe("s1", "messages", noopHandler())
-    const sub1Outcome = sub1.then(() => "ok", (e) => e) // capture the rejection — no unhandled
-    await waitFor(() => fakes.length === 1)
-
-    t.close() // aborts the in-flight open → sub1 must reject typed
-    expect(await sub1Outcome).toBeInstanceOf(TransportClosedError)
-
-    // Revive: a fresh subscribe re-dials. The frame must land on the NEW socket.
-    const sub2 = t.subscribe("s2", "messages", noopHandler())
-    await waitFor(() => releases[1] !== undefined)
-    releases[1]!()
-    await sub2
-    expect(fakes[1]!.sent.some((f) => f.t === "sub" && (f as { subId?: string }).subId === "s2")).toBe(true)
-    t.close()
-  })
-})
-
-describe("revived transport — dialing clears the intentional-close latch (#37)", () => {
-  it("auto-reconnects on a 1006 drop after a connect() revives a closed transport", async () => {
-    const fakes: Array<Fake> = []
-    let opens = 0
-    const t = new WebSocketTransport({
-      url: "wss://x",
-      reconnectDelay: () => 5,
-      open: () => {
-        opens++
-        const f = makeFake()
-        fakes.push(f)
-        return f.ws
-      },
-    })
-    await t.subscribe("s1", "messages", noopHandler())
-    expect(opens).toBe(1)
-
-    t.close()
-    await t.connect() // revive: dialing is intent, the latch must clear
-    expect(opens).toBe(2)
-
-    // An unexpected drop on the revived socket MUST auto-reconnect now — the
-    // pre-fix latch silenced this forever.
-    fakes[1]!.emit("close", { code: 1006 })
-    await waitFor(() => opens >= 3)
-    t.close()
-  })
-
-  it("delivers onClosed on a terminal 4xxx close after a connect() revives a closed transport", async () => {
-    const fakes: Array<Fake> = []
-    const closed: Array<[number | undefined, string | undefined]> = []
-    const t = new WebSocketTransport({
-      url: "wss://x",
-      reconnectDelay: 5,
-      onClosed: (code, reason) => closed.push([code, reason]),
-      open: () => {
-        const f = makeFake()
-        fakes.push(f)
-        return f.ws
-      },
-    })
-    await t.subscribe("s1", "messages", noopHandler())
-
-    t.close()
-    await t.connect() // revive: onClosed delivery must be restored too
-    fakes[1]!.emit("close", { code: 4403, reason: "removed from this workspace" })
-    await waitFor(() => closed.length === 1)
-    expect(closed[0]).toEqual([4403, "removed from this workspace"])
-    t.close()
-  })
 })
 
 describe("close() aborts an in-flight handshake — no leaked CONNECTING socket (#38)", () => {

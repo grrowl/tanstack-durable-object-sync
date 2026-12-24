@@ -4,6 +4,7 @@ import { compileSubsetQuery, UnsupportedPredicateError } from "../src/server/sql
 import { SubscriptionRegistry } from "../src/server/subscriptions.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: `in` decides membership on two paths — the snapshot in SQLite (the
 // compiled SQL) and deltas/catch-up in @tanstack/db's evaluator — and they
@@ -181,7 +182,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))

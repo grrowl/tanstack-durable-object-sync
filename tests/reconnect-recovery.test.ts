@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { answersHello } from "./hello.ts"
 
 // WHY: a transport must survive a reconnect attempt that fails to open — a
 // transient outage must never permanently wedge the client. If open() rejects,
@@ -23,6 +24,7 @@ function recorder(): Recorder {
       onDelta: (op, k, c) => events.push(["d", op, k, c]),
       onUptodate: () => events.push(["uptodate"]),
       onReset: () => events.push(["reset"]),
+      onError: () => {},
     },
   }
 }
@@ -68,7 +70,8 @@ describe("transport reconnect recovery — failed open must not wedge the client
     })
 
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed; appliedSeq>0
     expect(events.some((e) => e[0] === "snap" && e[1] === "seed")).toBe(true)
     const before = events.length
@@ -109,11 +112,9 @@ describe("transport reconnect recovery — failed open must not wedge the client
       reconnectDelay: 20,
       open: async () => {
         if (!allowOpen) throw new Error("server unreachable")
-        // Return a fake WebSocketLike that does nothing — we just need the
-        // connect() to succeed, not to exchange frames.
         const listeners = new Map<string, Array<(ev: { data?: unknown }) => void>>()
         const ws: WebSocketLike = {
-          send: () => {},
+          send: (data) => void answersHello(data, (type, ev) => listeners.get(type)?.forEach((l) => l(ev))),
           close: () => {},
           addEventListener: (type, l) => {
             const arr = listeners.get(type) ?? []
@@ -129,8 +130,7 @@ describe("transport reconnect recovery — failed open must not wedge the client
     // Fail-loud: the demand-path connect() must reject when open() throws.
     await expect(t.connect()).rejects.toThrow(/unreachable/)
 
-    // Without the fix, connectPromise stays as the cached rejection and a
-    // second connect() returns that same promise — still rejected.
+    // The failed dial must not be cached: a second connect() dials again.
     allowOpen = true
     await t.connect() // must succeed now
 

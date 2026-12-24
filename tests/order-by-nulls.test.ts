@@ -158,11 +158,12 @@ describe(`F4 bounded snapshot vs TanStack comparator`, () => {
     const snapshots: Array<Array<Row>> = []
     const transport = transportFor(r, snapshots)
     try {
-      await transport.subscribe("ties", "messages", {
-        onSnap() {}, onSnapEnd() {}, onDelta() {}, onUptodate() {}, onReset() {},
+      transport.subscribe("ties", "messages", {
+        onSnap() {}, onSnapEnd() {}, onDelta() {}, onUptodate() {}, onReset() {}, onError() {},
       }, undefined, [{ expression: { type: "ref", path: ["body"] }, compareOptions: {
         direction: "desc", nulls: "first", stringSort: "lexical",
       } }], K)
+      await transport.connect()
       await waitFor(() => snapshots.length > 0)
       tiedSnapshot = snapshots[0]!.map((row) => row.id)
       expect(tiedExpected).toHaveLength(K)

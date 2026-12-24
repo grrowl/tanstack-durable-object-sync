@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { MutationRejectedError, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { ClientFrame } from "../src/wire/frames.ts"
+import { answersHello } from "./hello.ts"
 
 // WHY: the transport is the client half of the inversion. These drive the real
 // transport against the real DO (the workerd accepted socket is injected as the
@@ -42,6 +43,7 @@ function recorder(): { events: Array<Array<unknown>>; handler: import("../src/cl
       onDelta: (op, k, c) => events.push(["d", op, k, c]),
       onUptodate: () => events.push(["uptodate"]),
       onReset: () => events.push(["reset"]),
+      onError: () => {},
     },
   }
 }
@@ -70,7 +72,8 @@ describe("WebSocketTransport (M3 client)", () => {
       s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('a','hi')")
     })
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end"))
     expect(events).toContainEqual(["snap", "a", { id: "a", body: "hi" }])
     t.close()
@@ -79,7 +82,8 @@ describe("WebSocketTransport (M3 client)", () => {
   it("confirms a mutation only after its delta is applied, advancing the cursor", async () => {
     const t = await connect("tr-mut")
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end"))
 
     expect(t.appliedCursor).toBe("0")
@@ -94,7 +98,8 @@ describe("WebSocketTransport (M3 client)", () => {
   it("awaitSeq resolves once the applied cursor reaches the target", async () => {
     const t = await connect("tr-await")
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end"))
     await t.sendMut(mut("x1", "a", "hi"))
     await expect(t.awaitSeq(t.appliedCursor)).resolves.toBeUndefined()
@@ -121,11 +126,12 @@ describe("WebSocketTransport (M3 client)", () => {
   // transport must force "arraybuffer". (workerd delivers ArrayBuffer already,
   // so only a direct check catches this.)
   it("forces binaryType=arraybuffer on the socket", async () => {
+    let onMessage!: (ev: { data?: unknown }) => void
     const fake = {
       binaryType: "blob",
-      send: () => {},
+      send: (data: unknown) => void answersHello(data, (_type, ev) => onMessage(ev)),
       close: () => {},
-      addEventListener: () => {},
+      addEventListener: (type: string, l: typeof onMessage) => void (type === "message" && (onMessage = l)),
       removeEventListener: () => {},
     }
     const t = new WebSocketTransport({ url: "ws://x", open: async () => fake as unknown as WebSocketLike })

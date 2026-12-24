@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import { initSchema, pruneChanges, readChangesSince } from "../src/server/changes.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: `_sync_changes` is bounded only by key-cardinality (compaction), so it
 // grows unbounded as keys accumulate. ADR-0009 adds age-based retention: prune
@@ -83,7 +84,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

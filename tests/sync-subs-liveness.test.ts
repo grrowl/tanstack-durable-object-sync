@@ -7,7 +7,7 @@ import type { TestApi } from "./test-worker.ts"
 // WHY: `_sync_subs` (ADR-0019) is socket EPHEMERA, not data — the table must
 // hold exactly the live subscriptions of currently-open sockets. ADR-0019 keeps
 // that invariant with three seams: `unsub` DELETEs the row, `webSocketClose`/
-// `webSocketError` DELETE the socket's rows, and `sweepOrphanSubs` (riding
+// `webSocketError` DELETE the socket's rows, and `sweepOrphanSockets` (riding
 // compaction) drops rows for sockets that died without a close. A downstream
 // field report (agent-canvas, against 0.6.0) observed the table growing to 44
 // rows over one interactive session and asked whether a facet still leaks on a
@@ -342,9 +342,12 @@ describe("_sync_subs row count == live subscriptions across churn (ADR-0019)", (
       onDelta: () => {},
       onUptodate: () => {},
       onReset: () => {},
+      onError: () => {},
     }
-    await transport.subscribe("messages#a", "messages", noop)
-    await transport.subscribe("messages#b", "messages", noop)
+    transport.subscribe("messages#a", "messages", noop)
+    await transport.connect()
+    transport.subscribe("messages#b", "messages", noop)
+    await transport.connect()
     await waitFor(async () => {
       const v = await subsView(stub)
       return v.live === 2 && v.sockets === 1

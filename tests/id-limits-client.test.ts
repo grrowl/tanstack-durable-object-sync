@@ -10,8 +10,8 @@ import { LONG_COMMAND, LONG_TABLE, type longSchema } from "./test-worker.ts"
 // bytes, so every id the library's client builds (a table name plus `#`,
 // `#fetch#` or `#hydrate#` and a counter, or a UUID) stays under the limit. This
 // drives the real client at the bound: sub, fetch, mutation and command all
-// work. And a sub refused for its id gets its `reset` on the watch keyed by that
-// id, which settles instead of hanging.
+// work. And a sub refused for its id gets its error on the watch keyed by that
+// id, so its load rejects.
 
 interface Msg {
   id: string
@@ -89,7 +89,7 @@ describe("the library's client at the name bound (ADR-0012 amendment 2026-11-17)
     t.close()
   })
 
-  it("a sub refused for its id: the reset reaches the watch with that id, which settles empty", async () => {
+  it("a sub refused for its id: the error reaches the watch with that id, whose load rejects", async () => {
     const t = transport(`refused-${crypto.randomUUID()}`)
     const ids = spyIds(t)
     const eager = createCollection(
@@ -104,8 +104,7 @@ describe("the library's client at the name bound (ADR-0012 amendment 2026-11-17)
       doCollectionOptions({ transport: t, table: farTable, getKey: (m: Msg) => m.id, syncMode: "on-demand" } as never),
     ) as never
     const q = createLiveQueryCollection((qb) => qb.from({ m: far }).where(({ m }: { m: Msg }) => eq(m.body, "keep")))
-    await q.preload() // settles: the watch took the reset as its refusal
-    expect(q.size).toBe(0)
+    await expect(q.preload()).rejects.toThrow(/LIMIT/)
     const farId = ids.subs.find((id) => id.startsWith(farTable))!
     expect(utf8Bytes(farId)).toBeGreaterThan(256)
 

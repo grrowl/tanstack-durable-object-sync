@@ -5,6 +5,7 @@ import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import { SYNC_TAG } from "../src/server/mixin.ts"
 import { type FakeHost, testSchema } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: the mixin's entire reason to exist is cohosting — one DO serving both its
 // framework's WebSocket surface AND tddc's sync protocol with no cross-talk
@@ -31,6 +32,13 @@ async function openWs(path: string, headers: Record<string, string> = {}): Promi
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
+  await sayHello(ws)
+  return ws
+}
+
+/** A socket of the host framework, which does not speak our protocol. */
+async function openHostWs(path: string): Promise<WebSocket> {
+  const ws = (await SELF.fetch(`https://example.com${path}`, { headers: { Upgrade: "websocket" } })).webSocket!
   ws.accept()
   return ws
 }
@@ -80,7 +88,7 @@ const insert = (txId: string, collection: string, id: string, body: string): Cli
 describe("Syncable over a partyserver-like host (ADR-0015)", () => {
   it("sync and host sockets coexist; each protocol's frames reach only its own sockets", async () => {
     const room = "coexist"
-    const hostWs = await openWs(`/host/${room}/_host`)
+    const hostWs = await openHostWs(`/host/${room}/_host`)
     const syncWs = await openWs(`/host/${room}/_sync`, { "x-user": "alice" })
 
     // A sync frame on the sync socket is handled by the mixin (snap-end back)…
@@ -109,7 +117,7 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
 
   it("a broadcast reaches only the sync socket, never the host socket", async () => {
     const room = "broadcast-iso"
-    const hostWs = await openWs(`/host/${room}/_host`)
+    const hostWs = await openHostWs(`/host/${room}/_host`)
     const syncWs = await openWs(`/host/${room}/_sync`, { "x-user": "bob" })
 
     syncWs.send(codec.encode(sub("s1", "messages")))
@@ -132,7 +140,7 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
   it("a non-sync upgrade reaches super.fetch (host claims /_host); /_sync never reaches the host", async () => {
     const room = "fetch-split"
     // /_host is claimed by the delegated host fetch.
-    const hostWs = await openWs(`/host/${room}/_host`)
+    const hostWs = await openHostWs(`/host/${room}/_host`)
     // A non-upgrade request falls through to the host, which 404s its own way.
     const res = await SELF.fetch(`https://example.com/host/${room}/status`)
     expect(res.status).toBe(404)
@@ -150,7 +158,7 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
 
   it("a host socket's message is delegated to super.webSocketMessage and handled by the host", async () => {
     const room = "delegate-msg"
-    const hostWs = await openWs(`/host/${room}/_host`)
+    const hostWs = await openHostWs(`/host/${room}/_host`)
     hostWs.send("host-frame")
     await new Promise((r) => setTimeout(r, 100))
     const stub = env.HOST_DO.get(env.HOST_DO.idFromName(room))
@@ -224,6 +232,26 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
       await handler.webSocketMessage(server, codec.encode(sub("s1", "messages")))
       server.send("marker") // an answer to the `sub` would arrive before this
       expect(await first).toBe("marker")
+    })
+  })
+
+  it("a socket from an older release, which never said hello, is closed on its first frame", async () => {
+    // Such a socket carries our tag and can survive a deploy in hibernation. Its
+    // client speaks another protocol and would wait for ever if it were ignored.
+    const room = "older-release"
+    await openWs(`/sync/${room}`) // construct the DO + its schema
+    await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), async (instance, state) => {
+      const pair = new WebSocketPair()
+      state.acceptWebSocket(pair[1], ["_tddc", "_tddc.sid:older"])
+      state.storage.sql.exec("INSERT INTO _sync_subs(socket_id, sub_id, collection) VALUES ('older', 's1', 'messages')")
+      pair[0].accept()
+      const closed = new Promise<number>((resolve) =>
+        pair[0].addEventListener("close", (e) => resolve((e as CloseEvent).code), { once: true }),
+      )
+      const handler = instance as unknown as { webSocketMessage(ws: WebSocket, m: Uint8Array): Promise<void> }
+      await handler.webSocketMessage(pair[1], codec.encode(sub("s2", "messages")))
+      expect(await closed).toBe(4400)
+      expect(state.storage.sql.exec("SELECT * FROM _sync_subs WHERE socket_id = 'older'").toArray()).toEqual([])
     })
   })
 
