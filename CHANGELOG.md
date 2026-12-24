@@ -10,6 +10,49 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Changed
 
+- **BREAKING: every socket begins with a hello, and both ends must be upgraded
+  together.** The client and the server exchange their protocol version before
+  any read or write. A server closes a socket of an older release with 4400 on
+  its first frame. An older client stops there, so the page must be reloaded with
+  the new bundle. A client of this release never gets a hello from an older
+  server, and its reads and writes fail at the time limit. If you speak the
+  protocol yourself, send `{ t: "hello", v: 1 }` and wait for the answer.
+- **BREAKING: a read the server cannot serve fails.** An unknown collection, a
+  query the server does not support, a limit, and an unexpected server error used
+  to look like a query with no rows, or never ended. Now `preload()` rejects with
+  `ReadRejectedError`, whose `code` is `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`,
+  `LIMIT` or `INTERNAL`. An empty result now always means that no rows match. On
+  the wire this is one frame, `{ t: "error", request, id, code }`. A `reset` is
+  only ever followed by a snapshot. `readSyncSnapshot` resolves with
+  `{ error: code }` for such a read, where it used to throw, so check for it if
+  you call it yourself. `SsrSnapshotTransport` does that for you.
+- **BREAKING: every read and write has one time limit, and `timeoutMs` defaults
+  to 10 seconds.** It was 5 seconds and did not cover the first load of a
+  collection, which could wait for ever. It now counts from the moment the read
+  or write was asked for, with all retries inside it. If a large eager collection
+  can take longer to load, raise it or use `syncMode: "on-demand"`. Reads of a
+  server render have the same limit (`SsrSnapshotTransport`'s `timeoutMs`).
+- **BREAKING: a transport that ended stays ended.** After `close()`, a denial
+  (a 4000 to 4999 close) or a `reconnectDelay` that returned `null`, `connect()`
+  and later writes used to revive the transport. They now reject with
+  `TransportClosedError`. Build a new transport and new collections. When a
+  transport ends, every pending read and write settles, and collections that
+  showed rows keep them with `health.hasErrors` set. Before, a denied first load
+  waited for ever and a denied live collection showed no sign of it.
+- **A first load waits out a short outage.** A failed first dial used to fail the
+  collection at once, although the transport kept retrying. An on-demand
+  collection is ready without a connection, and each of its queries waits for its
+  own rows. `preload()` or `reload()` of an on-demand collection therefore no
+  longer tells you that the server is reachable.
+- **BREAKING: a write with an unknown outcome always ends with
+  `ConnectionLostError`.** This now includes a write with no receipt in time on a
+  socket that stayed open, a write that was in flight at `close()`, and a command
+  the object restarted under. These used to be a plain `Error`.
+- **A write in flight is sent again even when no collection is loaded.** It used
+  to fail at once in that case.
+- **BREAKING for a custom `Transport` or `SubHandler`:** `subscribe()` returns
+  nothing, and every failure reaches the new `SubHandler.onError`. `Transport` no
+  longer has `connect()`.
 - **BREAKING: the wire is always MessagePack.** The `codec` option of
   `WebSocketTransport` and the JSON frame codec are gone. The server never read
   JSON frames, so a transport with that option could not sync. A text message
@@ -53,7 +96,7 @@ While pre-1.0, the public API may change between 0.x releases.
 - **BREAKING: ids and names have a length limit.** A `subId`, `fetchId` or
   `txId` may be at most 256 UTF-8 bytes, and a collection or command name at
   most 128. A frame whose id is over the limit gets its own refusal, with
-  nothing stored: `reset` for a sub, an empty `page` for a fetch, and
+  nothing stored: an `error` with `LIMIT` for a sub or a fetch, and
   `rejected` with `LIMIT_EXCEEDED` for a mutation or command. An `unsub`
   over the limit is ignored. A receipt stored under a longer `txId` before
   this release still replays. A mutation or command whose name is over the
@@ -64,7 +107,7 @@ While pre-1.0, the public API may change between 0.x releases.
   limit only through ids the app chose: a transaction id over 256 bytes passed
   to `createTransaction({ id })`, which is now rejected with
   `LIMIT_EXCEEDED`; a `table` option the server does not register, which
-  reads as an empty collection, as before; or direct transport calls
+  is refused; or direct transport calls
   (ADR-0012 amendment).
 - **A `since` above the head of the change log gets `reset` and a
   snapshot.** It used to get `uptodate`, so a client of an object whose
@@ -91,9 +134,7 @@ While pre-1.0, the public API may change between 0.x releases.
 - **The examples run on `@tanstack/db` and `@tanstack/react-db` 1.0.0-rc.1.5.**
   The ssr example also moves `@tanstack/react-router-with-db` to
   `^1.0.0-rc.1`, because 0.1.0 cannot be installed beside the release
-  candidate. No example source changed. On 1.0, if the first WebSocket dial of
-  chat or multi-do fails, the page must be reloaded. On 0.9 it recovered by
-  itself (ADR-0024 amendment, ADR-0028 D2).
+  candidate. No example source changed (ADR-0024 amendment).
 - **BREAKING (raw clients only):** the server rejects an insert or update
   whose `cols` carry the primary key with a value different from the op
   `key`, answering with a `VALIDATION` rejection before `authorize` runs.
@@ -104,11 +145,18 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A write is never sent again to a recreated object.** If the storage of a
+  Durable Object was replaced while a write was in flight, the client sent the
+  write to the new storage, where nothing remembered it. An old "clear the room"
+  could delete new messages. The hello now names the object's log, and a write is
+  sent again only to the log it was first sent to. Otherwise it ends with
+  `ConnectionLostError`.
 - **A write runs at most once per `txId`, also across a restart.** A command that
   awaited when the Durable Object restarted ran a second time when the client
   sent it again, so it could write its rows twice. A command now reserves its
-  `txId` before it runs. If the object restarts before it settles, the resend is
-  rejected with the new code `OUTCOME_UNKNOWN` and nothing runs. A mutation's
+  `txId` before it runs. If the object restarts before it settles, the resend runs
+  nothing and the call ends with `ConnectionLostError` (`OUTCOME_UNKNOWN` on the
+  wire). A mutation's
   receipt is now stored in the same transaction as its writes. A command whose
   result is too large to store (about 2 MB) is rejected with `NON_SERIALIZABLE`;
   it used to get no reply.
@@ -144,7 +192,7 @@ While pre-1.0, the public API may change between 0.x releases.
   `inArray` over every join key, so a join over more than 100 keys hit this
   (ADR-0013 amendment).
 - **A query over one of Durable Object SQLite's limits is now refused**
-  (`reset`, an empty page, or a rejected `readSyncSnapshot`) instead of
+  (`UNSUPPORTED_QUERY` or `LIMIT`) instead of
   hanging. The limits are bound parameters, expression depth, statement
   length, value size, ORDER BY terms, and a LIKE pattern over 50 bytes. The
   same applies to a `limit` or `offset` of 2^63 or more, a bigint comparison
