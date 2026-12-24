@@ -871,7 +871,8 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
       }
 
-      /** Run a named command (outside any transaction) and confirm with its result. */
+      /** Run a named command and confirm with its result. A command is async and not a
+       *  transaction: what it wrote before it failed stays, and is broadcast. */
       async #handleCall(ws: WebSocket, f: Extract<ClientFrame, { t: "call" }>): Promise<void> {
         return this.#oncePerTx(ws, f.txId, () => this.#applyCall(ws, f))
       }
@@ -974,8 +975,13 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         this.#send(ws, { t: "rejected", txId, error: { code: "LIMIT_EXCEEDED", message } })
       }
 
+      /** Record a rejection and answer it. A rejected command may have written rows,
+       *  which stay, so they are broadcast here as on success, this socket's deltas
+       *  first. A mutation has rolled back, so it usually has nothing to drain. */
       #rejectTx(ws: WebSocket, txId: string, message: string, code?: string): void {
         recordTx(this.#sql, txId, false, null, message, code ?? null, null)
+        this.#drainAndBroadcast()
+        this.#broadcaster.flushOne(ws)
         this.#send(ws, { t: "rejected", txId, error: code ? { code, message } : { message } })
       }
 

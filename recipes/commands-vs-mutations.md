@@ -72,6 +72,8 @@ other clients as ordinary changes, the same as a mutation's writes.
   result.
 - A mutation's `execute` is synchronous and runs in a transaction. A command's
   `execute` can be async and runs outside a transaction.
+- A mutation is all-or-nothing. A command is not: if it throws, the rows it wrote
+  before the throw stay written, and every client receives them.
 - A mutation returns nothing to the caller. A command returns a result.
 - Both can write rows that broadcast to other clients.
 

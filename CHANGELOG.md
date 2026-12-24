@@ -94,6 +94,11 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **What a command wrote reaches clients when the command fails.** A command
+  that deleted rows and then threw, or returned a result the wire cannot carry,
+  was rejected without a broadcast, so connected clients kept the deleted rows.
+  Its writes are now broadcast on every exit. A command is still not
+  all-or-nothing: what it wrote before the throw stays written.
 - **SSR: a render answers every read an on-demand collection makes.** A
   render failed when a query was answered by a fetch: a request that an
   earlier query covers (for example a list and a detail row of one table), on

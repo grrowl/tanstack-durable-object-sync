@@ -270,7 +270,9 @@ One `WebSocketTransport` per DO is shared by every collection on that DO
 `doCollectionOptions` (eager mode) to sync only a matching subset. Commands go through the
 same socket: `transport.call.<name>(args)` (typed sugar) or the low-level
 `transport.sendCall("clearRoom", undefined)` — both mint the txId for you and
-resolve with the command's result on `committed`. Arguments and results may be
+resolve with the command's result on `committed`. A mutation is all-or-nothing; a
+command is not: the rows it wrote before it threw stay written, and every client
+receives them. Arguments and results may be
 null, booleans, numbers, strings, bigints of up to 64 bits, valid Dates,
 `Uint8Array`s, and arrays and plain objects of those; anything else is refused
 with an error. On the wire `undefined` arrives as `null` and `-0` as `0`.

@@ -178,6 +178,14 @@ export const testSchema = sync.schema({
     boom: sync.command()(() => {
       throw new Error("command boom")
     }),
+    // Deletes every row, then fails after an await: by a throw, or with a result
+    // the wire cannot carry. The delete stays, so clients must see it.
+    clearThenFail: sync.command<"throw" | "wide">()(async ({ args, sql }) => {
+      sql.exec("DELETE FROM messages")
+      await Promise.resolve()
+      if (args === "throw") throw new Error("failed after writing")
+      return 2n ** 64n
+    }),
     // A result the binary wire cannot carry.
     wideResult: sync.command()(() => 2n ** 64n),
     // Carries an args Standard Schema — exercises command-args validation. As for
