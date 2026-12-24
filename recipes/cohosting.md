@@ -16,7 +16,8 @@ import { Syncable } from "tanstack-durable-object-sync" // or ".../server/mixin"
 class FeedAgent extends Syncable<Env, Claims>()(Agent<Env, State>) {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env) // host constructor first
-    // Auth hook for the sync upgrade (same contract as parseAttachment):
+    // The gate for every sync socket and server render. Throw when the claims are
+    // missing. Without this hook everyone gets in.
     this.sync.configure({ parseAttachment: (req) => readClaims(req) })
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql) // you create the tables…
@@ -32,8 +33,8 @@ The whole sync API lives behind one facade, `this.sync` (`registerSync`,
 `readSyncSnapshot` (the SSR read, public so that DO RPC can reach it), and the
 four WebSocket/`fetch` handlers. Sync
 sockets carry a reserved hibernation tag and a plain attachment, and the mixin
-claims only the `/_sync` path (configurable). Everything else is delegated to
-your host base, so the two protocols never cross. No framework is added to this
+claims only upgrades whose path ends in `/_sync` (configurable). Everything else is
+delegated to your host base, so the two protocols never cross. No framework is added to this
 library's dependency graph; you supply `Base`.
 
 ## Keeping the two protocols apart
@@ -75,8 +76,8 @@ Be clear-eyed about what backs the guarantee before you build on it.
   mixin over a partyserver-like fake and pins the safety properties: sockets are
   tag-partitioned, upgrades are path-partitioned, host traffic is delegated to
   `super`, the host's `sql` method is not shadowed, host tables get no triggers,
-  an untagged socket is never claimed, and the two side effects default off
-  with `configure` as a working toggle.
+  an untagged socket is never claimed, and `autoResponse` and `caseSensitiveLike`
+  default off with `configure` as a working toggle.
 - **Verified by source audit at pinned versions.** The claims about the real
   hosts (partyserver filters foreign sockets on `__pk`; `Agent` and `Think` add
   no socket entry points) were checked by reading partyserver 0.5.8, agents
@@ -125,7 +126,7 @@ cohosting over `Actor` becomes possible and this section will change.
 
 ## See also
 
-- ADR-0015 is the full design: the three discriminators, the `sql` decision,
+- ADR-0015 is the history of the design: the three discriminators, the `sql` decision,
   and the cohosting proof against each host.
 - ADR-0006 (`runSyncedWrite`), ADR-0007 (`registerSync`), ADR-0008 (trigger
   namespace safety) all compose unchanged with the mixin.

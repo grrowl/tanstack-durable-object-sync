@@ -32,7 +32,14 @@ messages: sync.collection<Message>({
       execute: ({ op, sql }) => sql.exec("INSERT INTO messages(...) VALUES (...)", op.cols.id /* ... */),
     },
     update: { execute: ({ op, sql }) => {/* op.cols is a partial patch */} },
-    delete: { execute: ({ op, sql }) => sql.exec("DELETE FROM messages WHERE id = ?", op.key) },
+    delete: {
+      // A delete carries only the key, so look up whose row it is.
+      authorize: ({ user, op, sql }) => {
+        const [message] = sql.exec<{ author: string }>("SELECT author FROM messages WHERE id = ?", op.key)
+        if (message && message.author !== user.userId) throw new Error("not your message")
+      },
+      execute: ({ op, sql }) => sql.exec("DELETE FROM messages WHERE id = ?", op.key),
+    },
   },
 }),
 ```
@@ -50,13 +57,20 @@ const { deleted } = await transport.call.clearRoom()
 ```ts
 // server
 commands: {
-  clearRoom: sync.command()(({ sql }) => {
-    const before = count(sql)
-    sql.exec("DELETE FROM messages")
-    return { deleted: before }
+  clearRoom: sync.command()({
+    authorize: ({ user }) => {
+      if (user.role !== "owner") throw new Error("only the owner may clear the room")
+    },
+    execute: ({ sql }) => {
+      const before = count(sql)
+      sql.exec("DELETE FROM messages")
+      return { deleted: before }
+    },
   }),
 },
 ```
+
+A mutation or a command with no `authorize` is open to everyone who can connect.
 
 A command's `execute` runs outside a transaction, so it can be async. It can do
 work a mutation cannot, such as calling another service, and it returns a value
