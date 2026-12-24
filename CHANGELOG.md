@@ -99,6 +99,13 @@ While pre-1.0, the public API may change between 0.x releases.
   was rejected without a broadcast, so connected clients kept the deleted rows.
   Its writes are now broadcast on every exit. A command is still not
   all-or-nothing: what it wrote before the throw stays written.
+- **A lost frame ends the connection instead of leaving wrong rows.** The
+  server swallowed an error from `send`, and the client ignored a frame it could
+  not decode. The frames after it still arrived, so the client looked up to date
+  with a change missing. The server now closes that socket with 1011, and the
+  client drops it. The normal reconnect then fetches what was missed. The client
+  ignores text messages, which are never frames, so a keepalive `ping` and
+  `pong` of your own is unaffected.
 - **SSR: a render answers every read an on-demand collection makes.** A
   render failed when a query was answered by a fetch: a request that an
   earlier query covers (for example a list and a detail row of one table), on
