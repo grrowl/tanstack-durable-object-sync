@@ -1,6 +1,7 @@
 # 0028 — `@tanstack/db` 1.0: the peer range admits the release candidates, and the adapter follows the 1.0 sync contract
 
-**Status:** Accepted. Amends [ADR-0022](./0022-db-version-support-policy.md):
+**Status:** Accepted. D1, D5, D6 and every pre-1.0 branch are superseded by
+[ADR-0030](./0030-db-1x-only.md). Amends [ADR-0022](./0022-db-version-support-policy.md):
 the peer range gains a second clause (§2), the contract table gains the rows
 below (§1), and the `locked` CI leg moves to the release candidate (§3). Updates
 the upstream behaviour that [ADR-0002](./0002-adversarial-review-corrections.md)

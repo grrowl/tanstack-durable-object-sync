@@ -212,7 +212,7 @@ describe("SQL/JS predicate parity (ADR-0013)", () => {
     expect(snap).toEqual([])
   })
 
-  // The nulls-last cursor shape TanStack 0.9 emits, composed as a whole.
+  // The nulls-last cursor shape TanStack DB emits, composed as a whole.
   it("gt OR isNull OR isUndefined: the cursor whereFrom agrees across paths", async () => {
     const where = fn("or", fn("gt", ref("body"), val("a")), fn("isNull", ref("body")), fn("isUndefined", ref("body")))
     const snap = await snapshotMembers("pp-cursor-snap", where)

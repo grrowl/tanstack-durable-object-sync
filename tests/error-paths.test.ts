@@ -6,7 +6,6 @@ import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
-import { settled } from "./settled.ts"
 
 // WHY: these tests pin three load-bearing invariants in the server's error paths:
 //   1. Atomicity — a failed mutation leaves no partial state; nothing is applied
@@ -245,7 +244,7 @@ describe("no mutation handler, at client altitude", () => {
     await coll.preload()
 
     // Seed via the existing insert mutation (allowed).
-    await settled(coll.insert({ id: "r1", body: "orig" }))
+    await coll.insert({ id: "r1", body: "orig" }).when("settled")
     expect(coll.get("r1")).toMatchObject({ body: "orig" })
 
     // update has NO handler on `transformed`.
@@ -257,7 +256,7 @@ describe("no mutation handler, at client altitude", () => {
 
     let err: unknown
     try {
-      await settled(tx)
+      await tx.when("settled")
     } catch (e) {
       err = e
     }

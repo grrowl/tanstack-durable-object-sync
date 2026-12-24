@@ -147,7 +147,7 @@ function eagerControls(getKey: (r: { id: string }) => string) {
     },
     commit: () => true,
     markReady: () => {},
-    markError: () => {},
+    fail: () => {},
     truncate: () => syncedData.clear(),
   }
 }
@@ -161,7 +161,7 @@ function onDemandControls() {
     write: () => {},
     commit: () => true,
     markReady: () => {},
-    markError: () => {},
+    fail: () => {},
     truncate: () => {},
   }
 }

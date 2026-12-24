@@ -1,8 +1,7 @@
 // WHY (bugbash F4-ties): when more rows tie on the order value than the limit,
 // WHICH rows land in the window is decided by the tie-break. @tanstack/db breaks
 // ties by row key, ascending regardless of the order direction (db-ivm
-// `createKeyedComparator` -> `compareKeys`, identical in 0.8.6/db-ivm 0.1.19 and
-// 0.9.2/db-ivm 0.1.22). SQLite's top-k otherwise picks by scan order, so the
+// `createKeyedComparator` -> `compareKeys`). SQLite's top-k otherwise picks by scan order, so the
 // server would ship a different window than the client's own live query holds.
 // Every bounded path builds its ORDER BY through `compileSubsetQuery`; these tests
 // drive the real sub and fetch paths and compare with TanStack's own answer.

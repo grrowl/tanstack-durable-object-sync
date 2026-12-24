@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Pack smoke test (ADR-0022): the package as npm consumers receive it.
+// Pack smoke test (ADR-0030): the package as npm consumers receive it.
 //
-//   node scripts/pack-smoke.mjs [--db <spec>]... [--keep]
+//   node scripts/pack-smoke.mjs [--db <spec>] [--keep]
 //
 // Builds and packs the package, checks the tarball ships everything its
-// manifest and source maps reference, then for each @tanstack/db spec (default:
-// the declared floor and the locked version) installs the tarball into a fresh
-// consumer (scripts/pack-smoke/) and:
+// manifest and source maps reference, then installs the tarball beside
+// @tanstack/db (default: the locked version) into a fresh consumer
+// (scripts/pack-smoke/) and:
 //   - type-checks it with skipLibCheck OFF — a Worker program (bundler and
 //     nodenext resolution) and a DOM-only browser program;
 //   - imports `./client` under Node's strict ESM resolution;
@@ -23,7 +23,6 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { dbFloor } from "./db-floor.mjs"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const fixture = join(root, "scripts/pack-smoke")
@@ -31,14 +30,13 @@ const require = createRequire(join(root, "package.json"))
 const installedVersion = (name) => require(`${name}/package.json`).version
 
 const args = process.argv.slice(2)
-const specs = []
+let spec = installedVersion("@tanstack/db")
 let keep = false
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--db" && args[i + 1]) specs.push(args[++i])
+  if (args[i] === "--db" && args[i + 1]) spec = args[++i]
   else if (args[i] === "--keep") keep = true
-  else fail(`unknown argument ${JSON.stringify(args[i])}; usage: pack-smoke.mjs [--db <spec>]... [--keep]`)
+  else fail(`unknown argument ${JSON.stringify(args[i])}; usage: pack-smoke.mjs [--db <spec>] [--keep]`)
 }
-if (specs.length === 0) specs.push(dbFloor(), installedVersion("@tanstack/db"))
 
 const tsc = require.resolve("typescript/bin/tsc")
 const wranglerBin = require.resolve("wrangler/bin/wrangler.js")
@@ -48,7 +46,7 @@ const { Miniflare } = createRequire(require.resolve("wrangler/package.json"))("m
 const workersTypes = installedVersion("@cloudflare/workers-types")
 
 /** Known diagnostics in @tanstack/db's OWN declarations: its local-storage
- *  types, and from 0.13 its IndexedDB types, assume DOM, absent from a Worker
+ *  types and its IndexedDB types assume DOM, absent from a Worker
  *  program. Shown, not failed on. Any other diagnostic fails — upstream's
  *  included: the root typecheck skips lib checks, so this is the only place an
  *  upstream declaration break shows. */
@@ -66,40 +64,38 @@ try {
   run("tar", ["xzf", tarball, "-C", work], work)
   step("tarball ships everything it references", () => checkTarball(pkgDir))
 
-  for (const spec of [...new Set(specs)]) {
-    const dir = join(work, `consumer-${spec.replace(/[^\w.-]/g, "_")}`)
-    for (const f of ["src", "tsconfig.worker.json", "tsconfig.worker.generated.json", "tsconfig.browser.json", "wrangler.json"]) {
-      cpSync(join(fixture, f), join(dir, f), { recursive: true })
-    }
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tddc-smoke-consumer", private: true, type: "module" }))
-    const tag = `[@tanstack/db ${spec}]`
-    step(`${tag} install`, () => {
-      run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", tarball,
-        `@tanstack/db@${spec}`], dir)
-      if (existsSync(join(dir, "node_modules/@cloudflare/workers-types"))) {
-        throw new Error("generated-types consumer unexpectedly installed @cloudflare/workers-types")
-      }
-      const got = JSON.parse(readFileSync(join(dir, "node_modules/@tanstack/db/package.json"), "utf8")).version
-      if (/^\d+\.\d+\.\d+$/.test(spec) && got !== spec) throw new Error(`installed @tanstack/db ${got}, wanted ${spec}`)
-      console.log(`  resolved @tanstack/db ${got}`)
-    })
-    step(`${tag} types: Wrangler-generated Worker program (bundler)`, () => {
-      run("node", [wranglerBin, "types", "worker-configuration.d.ts", "--config", "wrangler.json"], dir)
-      typecheck(dir, ["-p", "tsconfig.worker.generated.json"])
-    })
-    step(`${tag} install @cloudflare/workers-types`, () =>
-      run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", `@cloudflare/workers-types@${workersTypes}`], dir))
-    step(`${tag} types: worker program (bundler)`, () => typecheck(dir, ["-p", "tsconfig.worker.json"]))
-    step(`${tag} types: worker program (nodenext)`, () =>
-      typecheck(dir, ["-p", "tsconfig.worker.json", "--module", "nodenext", "--moduleResolution", "nodenext"]))
-    step(`${tag} types: browser program`, () => typecheck(dir, ["-p", "tsconfig.browser.json"]))
-    step(`${tag} runtime: node import of ./client`, () =>
-      run("node", ["--input-type=module", "-e",
-        `const m = await import("tanstack-durable-object-sync/client")
-         if (typeof m.doCollectionOptions !== "function") throw new Error("doCollectionOptions missing")`], dir))
-    await stepAsync(`${tag} runtime: boot in workerd + SSR render`, () => bootWorker(dir))
+  const dir = join(work, "consumer")
+  for (const f of ["src", "tsconfig.worker.json", "tsconfig.worker.generated.json", "tsconfig.browser.json", "wrangler.json"]) {
+    cpSync(join(fixture, f), join(dir, f), { recursive: true })
   }
-  console.log(`\npack smoke: OK (${[...new Set(specs)].join(", ")})`)
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tddc-smoke-consumer", private: true, type: "module" }))
+  const tag = `[@tanstack/db ${spec}]`
+  step(`${tag} install`, () => {
+    run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", tarball,
+      `@tanstack/db@${spec}`], dir)
+    if (existsSync(join(dir, "node_modules/@cloudflare/workers-types"))) {
+      throw new Error("generated-types consumer unexpectedly installed @cloudflare/workers-types")
+    }
+    const got = JSON.parse(readFileSync(join(dir, "node_modules/@tanstack/db/package.json"), "utf8")).version
+    if (/^\d+\.\d+\.\d+(-|$)/.test(spec) && got !== spec) throw new Error(`installed @tanstack/db ${got}, wanted ${spec}`)
+    console.log(`  resolved @tanstack/db ${got}`)
+  })
+  step(`${tag} types: Wrangler-generated Worker program (bundler)`, () => {
+    run("node", [wranglerBin, "types", "worker-configuration.d.ts", "--config", "wrangler.json"], dir)
+    typecheck(dir, ["-p", "tsconfig.worker.generated.json"])
+  })
+  step(`${tag} install @cloudflare/workers-types`, () =>
+    run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", `@cloudflare/workers-types@${workersTypes}`], dir))
+  step(`${tag} types: worker program (bundler)`, () => typecheck(dir, ["-p", "tsconfig.worker.json"]))
+  step(`${tag} types: worker program (nodenext)`, () =>
+    typecheck(dir, ["-p", "tsconfig.worker.json", "--module", "nodenext", "--moduleResolution", "nodenext"]))
+  step(`${tag} types: browser program`, () => typecheck(dir, ["-p", "tsconfig.browser.json"]))
+  step(`${tag} runtime: node import of ./client`, () =>
+    run("node", ["--input-type=module", "-e",
+      `const m = await import("tanstack-durable-object-sync/client")
+       if (typeof m.doCollectionOptions !== "function") throw new Error("doCollectionOptions missing")`], dir))
+  await stepAsync(`${tag} runtime: boot in workerd + SSR render`, () => bootWorker(dir))
+  console.log(`\npack smoke: OK (${spec})`)
 } catch (e) {
   console.error(`\npack smoke: FAILED\n${e.message}`)
   process.exitCode = 1

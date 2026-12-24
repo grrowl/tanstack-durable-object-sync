@@ -9,7 +9,7 @@ explains the displacement.
 |---|---|---|
 | [0000](./0000-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0001](./0001-sync-architecture.md) | Sync architecture: single-ordered-stream over a Durable Object | Accepted (amended by 0002; D11 builder superseded by 0014; D13 base class reframed as a mixin by 0015; D8 on-demand subset model superseded by 0023) |
-| [0002](./0002-adversarial-review-corrections.md) | Corrections from adversarial review: ordering, shaping, retention | Accepted (C5 retention refined by 0009; the upstream behaviour C2 verified changed in db 0.12, see 0028) |
+| [0002](./0002-adversarial-review-corrections.md) | Corrections from adversarial review: ordering, shaping, retention | Accepted (C5 retention refined by 0009; C2's empty commit retired by 0030) |
 | [0003](./0003-atomic-cursor-fetch.md) | Cursor load-more is one atomic fetch, not two | Accepted (naming amended by 0005; insert-if-absent also inside one page, 2026-11-17) |
 | [0004](./0004-after-commit-hook.md) | Side effects go in a fire-and-forget `afterCommit`, not the transaction | Accepted |
 | [0005](./0005-fetch-frame-mirrors-loadsubsetoptions.md) | The cursor `fetch` frame mirrors TanStack's `LoadSubsetOptions` | Accepted |
@@ -29,9 +29,10 @@ explains the displacement.
 | [0019](./0019-subscription-persistence-across-hibernation.md) | Subscriptions persist in SQLite and restore on hibernation wake | Accepted |
 | [0020](./0020-connect-contract-abortable-open.md) | connect() never resolves disconnected; open() is abortable via AbortSignal | Accepted (amends 0016 + 0011 seam) |
 | [0021](./0021-in-flight-settlement-unexpected-close.md) | In-flight mut/call settlement across an unexpected close: hold-and-replay + typed `ConnectionLostError` | Accepted (fixes #39; builds on 0020/0016/0011) |
-| [0022](./0022-db-version-support-policy.md) | `@tanstack/db` version support: an uncapped floor, tested at both ends | Accepted (supersedes 0011 D5 peer floor in part; peer range, contract table and `locked` leg amended by 0028) |
+| [0022](./0022-db-version-support-policy.md) | `@tanstack/db` version support: an uncapped floor, tested at both ends | Superseded by 0030 (superseded 0011 D5 peer floor in part) |
 | [0023](./0023-on-demand-watches-acquisitions-holds.md) | On-demand: watches, exact acquisitions, and row holds | Accepted (supersedes 0001 D8's subset model; 0.9 adapter contracts; locale ordering of text accepted as a limit, 2026-11-17; the adapter sends the tightest request the server can read, 2026-11-17) |
 | [0024](./0024-examples-single-tanstack-db.md) | Examples bundle exactly one `@tanstack/db`, and CI proves it | Accepted (examples only; amended: the examples move to the 1.0 release candidate) |
 | [0025](./0025-empty-op-key-rejection.md) | An empty `mut` op key is rejected with a reply, after the dedup lookup | Accepted (amends 0012 D1 for op keys; makes 0014 D3 true; amended: every per-tx rejection runs after the dedup lookup; a duplicate of an in-flight txId waits, then replays) |
 | [0026](./0026-cursor-resubscribe-round.md) | Hold the single cursor until a resubscribe round is complete | Accepted as a design, not built yet: the server close rule first, then the transport part (amends 0002 C1, 0011 D3, 0016 and 0023 D7) |
-| [0028](./0028-db-1-0-release-candidates.md) | `@tanstack/db` 1.0: the peer range admits the release candidates, and the adapter follows the 1.0 sync contract | Accepted (amends 0022; 0027 is reserved for a proposed ADR not yet merged) |
+| [0028](./0028-db-1-0-release-candidates.md) | `@tanstack/db` 1.0: the peer range admits the release candidates, and the adapter follows the 1.0 sync contract | Accepted (D1, D5, D6 and the pre-1.0 branches superseded by 0030; 0027 and 0029 are reserved for ADRs not yet merged) |
+| [0030](./0030-db-1x-only.md) | `@tanstack/db` 1.x only | Accepted (supersedes 0022 and the range part of 0028; retires 0002 C2's empty commit) |

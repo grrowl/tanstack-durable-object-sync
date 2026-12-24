@@ -11,9 +11,8 @@ import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 // shape: on @tanstack/db 1.0 it drops the first path element when it equals
 // `sourceAlias`, and it walks a path of any length. So a ref the compiler read as
 // `body` could be read by the evaluator as the whole row, or as `row.nope.body`.
-// The library's own client sends exactly `{ type: "ref", path: [name] }` on 0.8.6,
-// 0.9.2 and 1.0.0-rc.1.5 (measured through the adapter, in `where`, `orderBy` and
-// `cursor`), so a ref of any other shape is refused like a query off the floor.
+// The library's own client sends exactly `{ type: "ref", path: [name] }`
+// (measured through the adapter, in `where`, `orderBy` and `cursor`), so a ref of any other shape is refused like a query off the floor.
 
 const codec = createFrameCodec()
 const ref = (col: string) => ({ type: "ref", path: [col] })

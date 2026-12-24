@@ -1,4 +1,3 @@
-import * as db from "@tanstack/db"
 import { BTreeIndex, createCollection, createLiveQueryCollection, localOnlyCollectionOptions } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
@@ -6,7 +5,6 @@ import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { TestApi } from "./test-worker.ts"
 
-const version = "isWhereSubset" in db ? "0.8.x" : "0.9.x"
 const room = (tag: string): string => `bbD-${tag}-${crypto.randomUUID()}`
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -91,12 +89,12 @@ const K = 3
 const bodies = (q: { toArray: Array<{ body: string | null }> }) => q.toArray.map((m) => m.body)
 const strip = (o: Opts): Record<string, unknown> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined))
 
-describe(`F4 bounded snapshot vs TanStack comparator (@tanstack/db ${version})`, () => {
+describe(`F4 bounded snapshot vs TanStack comparator`, () => {
   for (const indexed of [false, true]) {
     for (const c of cases) {
       // bugbash F4-locale: SQLite BINARY cannot reproduce JS localeCompare.
       // Accepted limitation, not a fix to come (ADR-0023 amendment 2026-11-17).
-      // 0.9.x masks the bad bounded SQL result by subsequently fetching the full subset.
+      // Core masks the bad bounded SQL result by subsequently fetching the full subset.
       const locale = c.rows === caseRows && c.opts.stringSort !== "lexical"
       let bounded: Array<string | null> | undefined
       let expected: Array<string | null> | undefined
@@ -126,16 +124,14 @@ describe(`F4 bounded snapshot vs TanStack comparator (@tanstack/db ${version})`,
           bounded = boundedSnapshots[0]!.map((row) => row.body)
           expected = w
           if (!locale) expect(bounded).toEqual(w)
-          if (version === "0.9.x") {
-            await waitFor(() => JSON.stringify(bodies(got)) === JSON.stringify(w))
-          }
-          if (!locale || version === "0.9.x") expect(bodies(got)).toEqual(w)
+          await waitFor(() => JSON.stringify(bodies(got)) === JSON.stringify(w))
+          expect(bodies(got)).toEqual(w)
         } finally {
           t.close()
         }
       })
       if (locale) {
-        // bugbash F4-locale: the SQL snapshot alone is wrong, even when 0.9.x later recovers.
+        // bugbash F4-locale: the SQL snapshot alone is wrong, even though core later recovers.
         // Pinned on purpose: this fails the day the server matches the client's locale order.
         it.fails(`${c.name} index=${indexed} bounded locale parity`, () => {
           expect(bounded).toEqual(expected)
@@ -181,18 +177,16 @@ describe(`F4 bounded snapshot vs TanStack comparator (@tanstack/db ${version})`,
     expect(tiedSnapshot).toEqual(tiedExpected)
   })
 
-  // 0.9.x scrolls an indexed, cursor-expressible window with a cursor fetch.
+  // Core scrolls an indexed, cursor-expressible window with a cursor fetch.
   // For nulls: "last" its `whereFrom` is `gt(v) OR isNull OR isUndefined`, and
   // isNull/isUndefined joined the server's predicate floor for this (ADR-0013
   // amendment 2026-09-29, bugbash F4-cursor): before, the fetch was refused as an
   // empty page and the window never grew. nulls: "first" is the control: the same
-  // path, with a cursor the floor always compiled. 0.8.x never scrolls on
-  // setWindow (see on-demand-contracts), so there is nothing to pin.
+  // path, with a cursor the floor always compiled.
   for (const nulls of ["first", "last"] as const) {
-    const run = version === "0.8.x" ? it.skip : it
     let grown: Array<string | null> | undefined
     let expected: Array<string | null> | undefined
-    run(`scrolls an indexed asc nulls=${nulls} window with a cursor fetch`, async () => {
+    it(`scrolls an indexed asc nulls=${nulls} window with a cursor fetch`, async () => {
       const opts = { direction: "asc", nulls, stringSort: "lexical" } as const
       const all = nullRows.length
       const local = createCollection(localOnlyCollectionOptions<Row>({ id: `s-${crypto.randomUUID()}`, getKey: (row) => row.id, initialData: nullRows }))
@@ -226,8 +220,7 @@ describe(`F4 bounded snapshot vs TanStack comparator (@tanstack/db ${version})`,
         t.close()
       }
     })
-    const parity = version === "0.8.x" ? it.skip : it
-    parity(`the scrolled asc nulls=${nulls} window matches TanStack's order`, () => {
+    it(`the scrolled asc nulls=${nulls} window matches TanStack's order`, () => {
       expect(grown).toEqual(expected)
     })
   }

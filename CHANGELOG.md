@@ -10,6 +10,13 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Changed
 
+- **BREAKING: `@tanstack/db` 1.x only.** The peer range is `>=1.0.0-rc.1`, which
+  includes the 1.0 release candidates. Apps on `@tanstack/db` 0.8 to 0.15 stay
+  on 0.8.x of this package. A collection whose first load failed recovers
+  through `collection.reload()`; no collection recovers from `error` by itself.
+  The adapter no longer issues an empty sync commit after each on-demand
+  mutation, because 1.x drops the optimistic row when the mutation settles
+  (ADR-0030).
 - **BREAKING:** `registerSync` refuses a table with a generated column named
   `rowid` (virtual or stored) or a column named `__proto__`. Both used to
   register. With the first, every read with no `orderBy` was sorted by the

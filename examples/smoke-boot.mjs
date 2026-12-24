@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Boot smoke: run an example's worker in workerd and prove its modules
 // evaluate and serve. A dry-run bundle never executes the code, so a crash at
-// module evaluation (e.g. `crypto.getRandomValues()` at global scope — db 0.8.5
-// in a Worker) only shows up here (ADR-0024).
+// module evaluation (e.g. `crypto.getRandomValues()` at global scope in a
+// Worker) only shows up here (ADR-0024).
 //
 //   node ../smoke-boot.mjs <port> "<server command>" <probe>...
 //

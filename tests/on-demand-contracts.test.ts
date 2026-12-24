@@ -1,4 +1,3 @@
-import * as db from "@tanstack/db"
 import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, ilike, like } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
@@ -6,25 +5,19 @@ import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { TestApi } from "./test-worker.ts"
-import { settled } from "./settled.ts"
 
 // WHY: an on-demand collection is the union of the subsets its live queries
 // acquire, kept live by the DO's subscriptions (ADR-0023). These drive the REAL
 // upstream path — live-query mount/unmount, window moves, GC cleanup — against
-// the DO, on both the floor and the current @tanstack/db (ADR-0022), and pin
-// what the user sees: a query's rows are the rows its request asked for; a row
+// the DO, and pin what the user sees: a query's rows are the rows its request asked for; a row
 // another loaded query still holds is never deleted by a neighbour's move-out;
 // a released subset leaves nothing stale behind; one refused subscription never
 // disturbs the others; and cleanup leaves a shared transport alive.
 //
-// 0.9's ordered loader makes several of these routine (see ADR-0023): it asks
+// Core's ordered loader makes several of these routine (see ADR-0023): it asks
 // for boundary ties with a separate `where` (no cursor), asks for the FULL
 // matching subset after a published row is deleted or re-ordered, and replays
 // acquisitions release-then-reload.
-
-// @tanstack/db 0.9.0 removed the subset-algebra helpers (its CHANGELOG), so
-// their presence marks the 0.8.x floor. Used only where upstream itself differs.
-const db08 = "isWhereSubset" in db
 
 const room = (tag: string): string => `odc-${tag}-${crypto.randomUUID()}`
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
@@ -112,7 +105,7 @@ const bodies = (q: { toArray: Array<{ body: string }> }): Array<string> => q.toA
 
 describe("on-demand subset identity is the whole request (ADR-0023)", () => {
   it("two orders over the same where each get their own window", async () => {
-    // Pre-fix (0.8 and 0.9): identity was `where` alone, so the asc query
+    // Pre-fix: identity was `where` alone, so the asc query
     // shared the desc query's bounded snapshot and showed its rows.
     const r = room("orders")
     const t = transportFor(r)
@@ -128,12 +121,10 @@ describe("on-demand subset identity is the whole request (ADR-0023)", () => {
     t.close()
   })
 
-  it("growing an unindexed window loads the rows it grows into (0.9+)", async () => {
-    // No index: 0.9 re-requests `{ orderBy, limit: bigger }` with no cursor.
+  it("growing an unindexed window loads the rows it grows into", async () => {
+    // No index: core re-requests `{ orderBy, limit: bigger }` with no cursor.
     // Pre-fix it matched the first request's `where` and was answered with that
-    // request's already-settled promise — nothing reached the DO. 0.8.x never
-    // re-requests an unindexed window at all (upstream; an adapter cannot help),
-    // so there the window deliberately stays at its first page.
+    // request's already-settled promise — nothing reached the DO.
     const r = room("grow")
     const t = transportFor(r)
     await seed(r, Array.from({ length: 20 }, (_, i) => pad(i + 1)))
@@ -144,21 +135,16 @@ describe("on-demand subset identity is the whole request (ADR-0023)", () => {
     await win.preload()
     await waitFor(() => win.size === 3)
     await setWindow(win, 8)
-    if (db08) {
-      await sleep(100)
-      expect(win.size).toBe(3)
-    } else {
-      await waitFor(() => win.size === 8)
-      expect(bodies(win)).toEqual(["06", "07", "08", "09", "10", "11", "12", "13"])
-    }
+    await waitFor(() => win.size === 8)
+    expect(bodies(win)).toEqual(["06", "07", "08", "09", "10", "11", "12", "13"])
     t.close()
   })
 
   it("an indexed top-5 window backfills from the DO after a row in it is deleted", async () => {
-    // 0.9: a delete of a published row makes the ordered loader request the
+    // A delete of a published row makes the ordered loader request the
     // full matching subset. Pre-fix that request matched the first page's
     // `where` and settled on the 5-row window, so the loader believed the whole
-    // source was local and never refilled (0.8.x refilled via a cursor fetch).
+    // source was local and never refilled.
     const r = room("backfill")
     const t = transportFor(r)
     await seed(r, Array.from({ length: 20 }, (_, i) => pad(i + 1)))
@@ -173,7 +159,7 @@ describe("on-demand subset identity is the whole request (ADR-0023)", () => {
   })
 })
 
-describe("the board regression: a tied, expressible-order window (0.9 prefix-and-tie)", () => {
+describe("the board regression: a tied, expressible-order window (prefix-and-tie)", () => {
   // Mirrors examples/board: an ordered on-demand window whose order column is
   // expressible as a cursor (here a lexical string; the board uses a number)
   // and whose seed has tie bursts at the window boundary.
@@ -182,7 +168,7 @@ describe("the board regression: a tied, expressible-order window (0.9 prefix-and
 
   for (const indexed of [false, true]) {
     it(`an optimistic insert at the top of the window stays, and the window still pages (index: ${indexed})`, async () => {
-      // Pre-fix on 0.9: the boundary-tie load became a second live sub; its
+      // Pre-fix: the boundary-tie load became a second live sub; its
       // synthetic move-out delete for the new row followed the main sub's
       // insert, the row was lost once `committed` retired the overlay, and the
       // resulting full-source request was swallowed — paging died.
@@ -198,19 +184,14 @@ describe("the board regression: a tied, expressible-order window (0.9 prefix-and
       await win.preload()
       await waitFor(() => win.size === 8)
 
-      await settled(messages.insert({ id: "new1", body: "99" }))
+      await messages.insert({ id: "new1", body: "99" }).when("settled")
       await sleep(50) // the commit batch and `committed` have both landed
       expect(messages.get("new1")).toMatchObject({ body: "99" })
       expect(bodies(win)[0]).toBe("99")
 
       await setWindow(win, 30)
-      // 0.8.x never pages this window, with or without the lexical index
-      // (upstream-only check: no request reaches the source); its cursor
-      // paging is pinned by the backfill test above.
-      if (!db08) {
-        await waitFor(() => win.size === 30)
-        expect(bodies(win).slice(0, 3)).toEqual(["99", "21", "21"])
-      }
+      await waitFor(() => win.size === 30)
+      expect(bodies(win).slice(0, 3)).toEqual(["99", "21", "21"])
       // B: boundary ties never become extra live subscriptions on the DO.
       expect(await serverSubCount(r)).toBe(1)
       sub.unsubscribe()
@@ -263,9 +244,9 @@ describe("row ownership across overlapping subsets (ADR-0023)", () => {
   })
 })
 
-describe("release and reload (0.9 'support a release/load gap')", () => {
+describe("release and reload (upstream: 'support a release/load gap')", () => {
   it("a row deleted while its subset was released does not come back on reload", async () => {
-    // Pre-fix (0.8 and 0.9): release unsubscribed but kept the rows; nothing
+    // Pre-fix: release unsubscribed but kept the rows; nothing
     // kept them live, and the reload snapshot carries no tombstones.
     const r = room("gap")
     const t = transportFor(r)
@@ -321,9 +302,8 @@ describe("release and reload (0.9 'support a release/load gap')", () => {
 
 describe("a refused subscription stays contained", () => {
   it("an unsupported predicate beside a valid subset: the valid rows stay, no resubscribe storm", async () => {
-    // Pre-fix the refusal (`reset`, no snapshot) truncated the WHOLE collection:
-    // on 0.8 the valid subset's rows were wiped and never reloaded; on 0.9 the
-    // truncate replay re-subscribed the refused predicate, forever.
+    // Pre-fix the refusal (`reset`, no snapshot) truncated the WHOLE collection,
+    // and the truncate replay re-subscribed the refused predicate, forever.
     const r = room("refused")
     const frames: Array<string> = []
     const t = transportFor(r, { frames })
@@ -345,7 +325,7 @@ describe("a refused subscription stays contained", () => {
 describe("cleanup and restart", () => {
   it("cleaning up an on-demand collection leaves a shared transport serving its other collections", async () => {
     // Pre-fix on-demand cleanup closed the (shared) transport; an eager
-    // collection on it silently stopped receiving changes. 0.9.1's GC reclaim
+    // collection on it silently stopped receiving changes. Core's GC reclaim
     // runs cleanup for collections that start syncing without subscribers.
     const r = room("shared")
     const t = transportFor(r)
@@ -397,8 +377,8 @@ describe("more ownership edges", () => {
   it("releasing a subset while an optimistic update of one of its rows is in flight", async () => {
     // Release deletes the rows only that subset held (ADR-0023). A row with a
     // pending optimistic update stays visible through its overlay; the write
-    // still commits on the DO; once confirmed, nothing holds the row, so the
-    // post-mutation empty commit retires the overlay and the row leaves.
+    // still commits on the DO; once confirmed, nothing holds the row, so
+    // the row leaves with its overlay.
     const r = room("release-pending")
     const gate: Gate = { hold: false, queue: [], only: ["committed"] }
     const t = transportFor(r, { gate })
@@ -417,7 +397,7 @@ describe("more ownership edges", () => {
     expect(messages.get("m00")).toMatchObject({ body: "x2" }) // the overlay still shows it
     gate.hold = false
     for (const deliver of gate.queue.splice(0)) deliver()
-    await settled(tx)
+    await tx.when("settled")
     // The release's deletes are sync writes, which core applies once the
     // persisting user transaction settles: then nothing holds either row.
     await waitFor(() => messages.get("m00") === undefined && messages.get("m01") === undefined)
@@ -428,7 +408,7 @@ describe("more ownership edges", () => {
     t.close()
   })
 
-  it("an optimistic delete then re-insert of one key round-trips (0.9.1)", async () => {
+  it("an optimistic delete then re-insert of one key round-trips", async () => {
     const r = room("reinsert")
     const t = transportFor(r)
     await seed(r, ["x"])
@@ -436,17 +416,16 @@ describe("more ownership edges", () => {
     const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => gt(m.body, "")))
     await q.preload()
     await waitFor(() => q.size === 1)
-    await settled(messages.delete("m00"))
-    await settled(messages.insert({ id: "m00", body: "again" }))
+    await messages.delete("m00").when("settled")
+    await messages.insert({ id: "m00", body: "again" }).when("settled")
     await waitFor(() => (messages.get("m00") as { body?: string } | undefined)?.body === "again")
     expect(q.toArray.map((m) => m.body)).toEqual(["again"])
     t.close()
   })
 
-  it("a subset load settles only once its rows are visible (0.8.5 commit receipts)", async () => {
+  it("a subset load settles only once its rows are visible (commit receipts)", async () => {
     // While a user transaction is persisting, core queues sync commits behind it
-    // and `commit()` returns a pending receipt. The load must wait for it: a
-    // receipt-less core (< 0.8.5) would settle while the rows are invisible.
+    // and `commit()` returns a pending receipt. The load must wait for it.
     const r = room("receipt")
     const gate: Gate = { hold: false, queue: [], only: ["committed"] }
     const t = transportFor(r, { gate })
@@ -464,7 +443,7 @@ describe("more ownership edges", () => {
     await sleep(60) // the snapshot has arrived and its commit is queued
     gate.hold = false
     for (const deliver of gate.queue.splice(0)) deliver()
-    await settled(tx)
+    await tx.when("settled")
     await loaded
     expect(visibleAtSettle).toBe(true)
     t.close()
@@ -537,7 +516,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     return { subs, unsubs, fetches, handlers, rows, res, truncates: () => truncates, releaseFetch: release }
   }
 
-  it("request data is never mutated (0.9: LoadSubsetOptions are immutable)", async () => {
+  it("request data is never mutated (LoadSubsetOptions are immutable)", async () => {
     const h = harness([{ id: "a", body: "x" }])
     const base = deepFreeze({ where: eqBody("x"), orderBy: [{ expression: { type: "ref", path: ["body"] }, compareOptions: { direction: "asc" } }], limit: 5 })
     await h.res.loadSubset(base) // opens a watch
@@ -575,8 +554,10 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     // Core aborts a request's signal and releases its acquisition together.
     // A covered fetch is guarded by the release (it may be shared: see below);
     // a cursor page (never shared) by the signal itself.
+    // The watch has a limit: under one that holds its whole `where`, a cursor
+    // request fetches nothing, and there would be no page to guard.
     const h = harness([{ id: "late", body: "x" }])
-    await h.res.loadSubset({ where: eqBody("x") })
+    await h.res.loadSubset({ where: eqBody("x"), limit: 5 })
     const ac = new AbortController()
     const covered = { where: eqBody("x"), limit: 10, signal: ac.signal }
     const p = h.res.loadSubset(covered)
@@ -592,6 +573,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     ac2.abort()
     h.releaseFetch()
     await q
+    expect(h.fetches).toHaveLength(2)
     expect(h.rows.has("late")).toBe(false)
   })
 
@@ -646,7 +628,7 @@ describe("codex diff review: pinned fixes", () => {
     t.close()
   })
 
-  it("a watch whose own filter is an `and` still covers 0.9's boundary-tie request", async () => {
+  it("a watch whose own filter is an `and` still covers core's boundary-tie request", async () => {
     // The tie request is `and(subscriptionWhere, tie)`; when the subscription
     // where is itself an `and`, every one of its conjuncts must be matched.
     const r = room("compound")

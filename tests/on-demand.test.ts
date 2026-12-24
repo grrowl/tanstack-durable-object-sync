@@ -5,7 +5,6 @@ import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { ClientFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
-import { settled } from "./settled.ts"
 
 // WHY: on-demand loads ONLY the subsets live queries request, instead of
 // syncing the whole collection. These pin: distinct `where`s become distinct
@@ -329,8 +328,8 @@ describe("on-demand loadSubset (M11) — against the DO", () => {
     await messages.preload()
 
     // Top-5 by body desc — the live query's limit must bound the load. The
-    // order is lexical so 0.9 can express it as a cursor: for an order it
-    // cannot express (e.g. the default locale string order) 0.9 asks for the
+    // order is lexical so core can express it as a cursor: for an order it
+    // cannot express (e.g. the default locale string order) core asks for the
     // full matching subset instead, and the adapter honours that (ADR-0023).
     const top5 = createLiveQueryCollection((q) =>
       q.from({ m: messages }).orderBy(({ m }) => m.body, { direction: "desc", stringSort: "lexical" }).limit(5),
@@ -451,7 +450,7 @@ describe("on-demand loadSubset (M11) — against the DO", () => {
     )
     await messages.preload()
     // Bounded window — top 3 by body desc (m5, m4, m3). m0 is cold. Lexical so
-    // 0.9 pages by cursor rather than loading the full subset (see above).
+    // core pages by cursor rather than loading the full subset (see above).
     const top3 = createLiveQueryCollection((q) =>
       q.from({ m: messages }).orderBy(({ m }) => m.body, { direction: "desc", stringSort: "lexical" }).limit(3),
     )
@@ -484,13 +483,29 @@ describe("on-demand loadSubset (M11) — against the DO", () => {
     await kept.preload()
 
     // Insert a row OUTSIDE the loaded subset (body !== "keep").
-    await settled(messages.insert({ id: "z", body: "other" }))
+    await messages.insert({ id: "z", body: "other" }).when("settled")
 
     // It must not linger in the collection: the out-of-subset row is retired
-    // (synthetic delete to the loaded sub; empty-commit backstop).
+    // (synthetic delete to the loaded sub).
     await waitFor(() => messages.get("z") === undefined)
     expect(messages.get("z")).toBeUndefined()
     expect(kept.get("z")).toBeUndefined()
+    t.close()
+  })
+
+  it("a write with no subset loaded, which no frame ever answers, leaves nothing behind", async () => {
+    // The server sends only `committed`: there is no subscription to carry a
+    // delta or a synthetic delete. The adapter does nothing for this case. It
+    // relies on core dropping the optimistic row when the mutation settles.
+    const t = realTransport("od-no-subset")
+    const messages = createCollection(
+      doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" }),
+    )
+    await messages.preload()
+    const tx = messages.insert({ id: "z", body: "other" })
+    expect(messages.get("z")).toMatchObject({ body: "other" })
+    await tx.when("settled")
+    await waitFor(() => messages.get("z") === undefined)
     t.close()
   })
 })
