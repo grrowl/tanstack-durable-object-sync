@@ -100,6 +100,16 @@ export function installTriggers(sql: SqlStorage, tbl: string, pk: string): void 
        INSERT INTO _sync_changes(tbl,key,op,ts) VALUES ('${tbl}', CAST(OLD."${pk}" AS TEXT), 'delete', unixepoch()*1000);
      END`,
   )
+  // An UPDATE that changes the key leaves no row under the old one, and the
+  // `_au` entry names only the new one. A trigger of its own, because
+  // `IF NOT EXISTS` would leave an `_au` installed by an earlier build as it is.
+  // BINARY, so a key that differs only by the column's collation still counts.
+  sql.exec(
+    `CREATE TRIGGER IF NOT EXISTS "_sync_changes_${tbl}_ak" AFTER UPDATE OF "${pk}" ON "${tbl}"
+     WHEN OLD."${pk}" COLLATE BINARY IS NOT NEW."${pk}" BEGIN
+       INSERT INTO _sync_changes(tbl,key,op,ts) VALUES ('${tbl}', CAST(OLD."${pk}" AS TEXT), 'delete', unixepoch()*1000);
+     END`,
+  )
 }
 
 /**
@@ -126,6 +136,7 @@ export function ensureTriggers(
     want.add(`_sync_changes_${table}_ai`)
     want.add(`_sync_changes_${table}_au`)
     want.add(`_sync_changes_${table}_ad`)
+    want.add(`_sync_changes_${table}_ak`)
   }
   // GLOB, not LIKE: `_` is a LIKE wildcard but a GLOB literal, so this matches
   // exactly our `_sync_changes_` namespace and never an author trigger.

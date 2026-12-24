@@ -48,15 +48,19 @@ library's dependency graph; you supply `Base`.
   carrying `__pk` would make a partyserver-like host mis-claim the sync socket.
   The reserved tag keeps the sync side correct regardless, and the mixin logs an
   error if it sees `__pk` in a sync attachment, but keep it out of your claims.
-- **Two DO-global side effects default OFF over a non-`DurableObject` base**,
+- **Three DO-global side effects default OFF over a non-`DurableObject` base**,
   and ON for plain `SyncDurableObject`. Opt in with
-  `this.sync.configure({ autoResponse: true, caseSensitiveLike: true })`:
+  `this.sync.configure({ autoResponse: true, caseSensitiveLike: true, recursiveTriggers: true })`:
   - `autoResponse`: `setWebSocketAutoResponse("ping","pong")` is DO-wide and
     would answer a literal `"ping"` frame from *your host's* client before the
     host sees it.
   - `caseSensitiveLike`: `PRAGMA case_sensitive_like = ON` is connection-wide
     and changes your host's own `LIKE` queries. (Sync needs it for filtered
     subscription parity, ADR-0013.)
+  - `recursiveTriggers`: `PRAGMA recursive_triggers = ON` is connection-wide and
+    lets your host's own triggers fire themselves. (Sync needs it to see the row
+    `INSERT OR REPLACE` takes away. Leave it off only if no synced table is
+    written that way.)
 - **Never register a host-owned table as a synced collection.** CDC triggers
   install only on the tables you register, so a host's own tables
   (`cf_agents_*`, Think's `assistant_*`) stay untouched by default. But nothing

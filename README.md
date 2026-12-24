@@ -211,6 +211,13 @@ export class SessionDO extends SyncDurableObject<Env, Claims> {
 > webhook, a cron job, a bulk seed — go through `this.runSyncedWrite(sql => …)`:
 > it applies your write and broadcasts it to connected clients (ADR-0006).
 
+> [!NOTE]
+> The library turns `PRAGMA recursive_triggers` on, so that a row
+> `INSERT OR REPLACE` takes away reaches clients as a delete. It holds for your
+> own triggers too: one that writes the table it watches now runs itself, and
+> needs a `WHEN` that ends it. Over another host base it is off unless you call
+> `this.sync.configure({ recursiveTriggers: true })`.
+
 ### 2. Route the upgrade from your Worker (the trust boundary)
 
 This Worker fronts every `/sync/<sessionId>` WebSocket upgrade: match the path,
@@ -554,7 +561,7 @@ the two protocols never cross. No framework is added to tddc's dependency graph;
 you supply `Base`.
 
 Cohosting has a few conventions — reach `this.ctx.storage.sql` (not `this.sql`),
-keep `__pk` out of your claims, opt in to two DO-global side effects, sync only
+keep `__pk` out of your claims, opt in to three DO-global side effects, sync only
 your own tables — and one caveat: a `@cloudflare/actors` `Actor` won't cohost
 out of the box, since its `Sockets` helper takes over socket connections
 completely. You can still compose the Actors features you do use — `Alarms`,

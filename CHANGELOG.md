@@ -8,6 +8,18 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A row that left a table without a `DELETE` statement stayed on clients.**
+  `INSERT OR REPLACE` that took away another row (the one holding a conflicting
+  `UNIQUE` value), and an `UPDATE` of the primary key, logged only the new key.
+  Subscribers kept the old row until their next full snapshot. The first is
+  fixed by `PRAGMA recursive_triggers = ON`, by default over a bare
+  `DurableObject` and with `configure({ recursiveTriggers: true })` over another
+  host; a trigger of your own that writes the table it watches now runs itself.
+  The second is fixed by a fourth trigger per collection. Rows left behind
+  before this release stay until the client takes a fresh snapshot.
+
 ### Changed
 
 - **BREAKING: every socket begins with a hello, and both ends must be upgraded
