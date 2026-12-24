@@ -402,6 +402,9 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Tests
 
+- The suite has no expected failures. The last ten pinned two accepted limits,
+  text order by locale and a `txId` that another party holds, which
+  `docs/contract.md` lists under "Not promised".
 - Known bugs are now pinned as expected failures (`it.fails`, tagged
   `bugbash <ID>`), so each fix flips its tests:
   - The single client cursor skips changes when the socket drops during a
