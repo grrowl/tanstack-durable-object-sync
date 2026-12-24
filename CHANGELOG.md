@@ -72,7 +72,10 @@ Before 1.0, the public API changed between 0.x releases.
   `onSnapEnd`. `onChanges(changes)` replaces `onDelta` and `onUptodate`, and the optional
   `onCommit()` follows it. The new `onError` gets every failure. `onRestart` is gone and
   `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
-  nothing, and `Transport` no longer has `connect()`.
+  nothing, and `Transport` no longer has `connect()`. `fetch(frame, options)` gets a second
+  argument, the exported type `PageOptions`: `askedAt` is when the reader asked, `patient`
+  says that the time limit counts only time with a connection open, and `signal` aborts
+  when nobody reads the page any more. Then end the page at once, with no rows.
 - **An eager collection's `where` is refused if the server would match other rows than the
   client.** This is new for a `like` pattern with a `_`, for a comparison with a `Date`, a
   boolean, `NaN` or bytes, and for an `in` list with bytes. Compare with a string or a number
