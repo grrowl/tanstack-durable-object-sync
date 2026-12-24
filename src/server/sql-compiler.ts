@@ -2,9 +2,9 @@
 // `where` plus orderBy/limit/offset into a parameterised SELECT, so subset
 // shaping runs in SQLite rather than scanning every row in memory.
 //
-// Supported operator floor (D6): eq, gt, gte, lt, lte, like, in, and, or,
-// not. Anything outside it — ne, ilike, isNull, functional/nested-path
-// predicates — throws UnsupportedPredicateError. The caller rejects such a
+// Supported operator floor (D6): eq, gt, gte, lt, lte, like, in, isNull,
+// isUndefined, and, or, not. Anything outside it (ne, ilike, functional or
+// nested-path predicates) throws UnsupportedPredicateError. The caller rejects such a
 // subscription rather than silently falling back to a full scan (fail loud).
 //
 // The floor is exactly the set of operators that the SQL snapshot path and
@@ -14,6 +14,13 @@
 // the delta path. `like` stays in the floor but is only correct because the DO
 // sets `PRAGMA case_sensitive_like = ON` (SyncDurableObject constructor), which
 // makes SQLite LIKE case-sensitive to match @tanstack/db's case-sensitive `like`.
+// Where a host left the pragma off, `like` is refused (`usesLike` below).
+//
+// Text is compared and sorted as BINARY whatever collation the column declares,
+// because the evaluator knows no other.
+//
+// The on-demand adapter runs this module too, to ask what the server can read, so
+// it must stay free of the workerd runtime.
 
 import { columnRefProblem, IDENT } from "../wire/column-ref.ts"
 
@@ -102,8 +109,7 @@ function isNode(x: unknown): x is Node {
  *
  *  The ref must have the one shape `columnRefProblem` accepts (ADR-0013
  *  amendment 2026-11-17, column references). `where` and `orderBy` both come
- *  here, and the on-demand adapter uses the same rule to decide which `orderBy`
- *  it can send. */
+ *  here. */
 function column(node: unknown, names: Set<string>): string {
   const problem = columnRefProblem(node)
   if (problem !== null) throw new UnsupportedPredicateError(problem)
@@ -114,11 +120,23 @@ function column(node: unknown, names: Set<string>): string {
 
 function literal(node: unknown, params: Array<unknown>): string {
   if (!isNode(node) || node.type !== "val") throw new UnsupportedPredicateError("comparison value must be a literal")
-  // workerd cannot bind a bigint (README: not supported in Durable Object storage).
-  // Not dropped as `in` drops it: `gt`/`lt` compare a bigint with a number.
-  if (typeof node.value === "bigint") throw new UnsupportedPredicateError("a bigint comparison value is not supported")
-  params.push(node.value)
+  // Any other value is bound as something the evaluator does not compare with (a
+  // Date and a boolean as text, NaN as NULL), or cannot be bound at all (a bigint).
+  // Not dropped as `in` drops it: `gt`/`lt` can still match.
+  const v = node.value
+  if (v != null && typeof v !== "string" && (typeof v !== "number" || Number.isNaN(v))) {
+    throw new UnsupportedPredicateError("a comparison value must be a string, a number or null")
+  }
+  params.push(v)
   return "?"
+}
+
+/** SQL that is true only for a stored value the evaluator can equate with `v`: one
+ *  of the same kind. SQLite converts by the column's affinity instead, so `1` would
+ *  match the text "1.0", and "5" the integer 5. NULL passes, so that a comparison
+ *  with it stays unknown, as in the evaluator, and `not` leaves it out too. */
+function sameKind(col: string, v: string | number): string {
+  return `typeof(${col}) IN (${typeof v === "string" ? "'text'" : "'integer', 'real'"}, 'null')`
 }
 
 /** Compiled SQL for one expression, with what the depth bound needs: its height
@@ -140,11 +158,7 @@ interface Compiled {
  *  numbers bind one each, because JSON text does not carry every double exactly.
  *  One OR term per kind keeps the pk index (SQLite's MULTI-INDEX OR).
  *
- *  @tanstack/db's `in` compares by kind (a string never equals a number) where
- *  SQLite converts by column affinity (`1` would match the text "1.0" in a TEXT
- *  column, "5" the integer 5 in an INTEGER one), so each kind matches only
- *  stored values of that kind. Allowing `typeof … 'null'` keeps a NULL column
- *  NULL (unknown), as the evaluator does, so `not` leaves it out too.
+ *  Each kind matches only stored values of that kind (`sameKind`).
  *
  *  The evaluator compares a Date by its time value (`normalizeValue`),
  *  so a Date travels as that number. A value that can equal nothing a
@@ -162,14 +176,14 @@ function compileIn(col: string, list: Array<unknown>, params: Array<unknown>): C
     else if (Number.isSafeInteger(v)) ints.push(v as number)
     else if (typeof v === "number" && !Number.isNaN(v)) others.push(v)
   }
-  const textGuard = `typeof(${col}) IN ('text', 'null')`
-  const numberGuard = `typeof(${col}) IN ('integer', 'real', 'null')`
+  const textGuard = sameKind(col, "")
+  const numberGuard = sameKind(col, 0)
   // AND(col IN …, typeof(col) IN …): 1 + typeof's 3 = 4. A `json_each` term also
   // marks the `where` as holding a subquery (see `depthBound`).
   const terms: Array<Compiled> = []
   if (texts.length > 0) {
     params.push(JSON.stringify(texts))
-    terms.push({ sql: `(${col} IN (SELECT value FROM json_each(?)) AND ${textGuard})`, height: 4, subquery: true })
+    terms.push({ sql: `(${col} COLLATE BINARY IN (SELECT value FROM json_each(?)) AND ${textGuard})`, height: 4, subquery: true })
   }
   if (ints.length > 0) {
     params.push(JSON.stringify(ints))
@@ -237,8 +251,22 @@ function compileExpr(node: unknown, params: Array<unknown>, names: Set<string>):
       if (utf8Bytes(lit.value) > MAX_LIKE_PATTERN_BYTES) {
         throw new UnsupportedPredicateError(`'like' pattern is over ${MAX_LIKE_PATTERN_BYTES} bytes`)
       }
+      // SQLite matches `_` with one code point and the evaluator with one UTF-16
+      // unit, so they disagree on an emoji. Neither has an escape for it.
+      if (lit.value.includes("_")) {
+        throw new UnsupportedPredicateError("'like' with the '_' wildcard is not supported for server-side filtering")
+      }
+      // SQLite reads a number or bytes as text here; the evaluator gives false for them.
+      const col = column(args[0], names)
+      return { sql: `(${col} LIKE ${literal(lit, params)} AND ${sameKind(col, lit.value)})`, height: 4 }
     }
-    return { sql: `${column(args[0], names)} ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
+    const col = column(args[0], names)
+    // BINARY, or the comparison takes the collation the column declares.
+    const sql = `${col} COLLATE BINARY ${COMPARATORS[name]} ${literal(args[1], params)}`
+    const v = (args[1] as { value: string | number | null | undefined }).value
+    // `eq` only: `gt` and the like convert in the evaluator too (`5 > "3"`), so a guard
+    // would lose rows. docs/contract.md, "Not promised", has where the two differ.
+    return name === "eq" && v != null ? { sql: `(${sql} AND ${sameKind(col, v)})`, height: 4 } : { sql, height: 2 }
   }
   if (name === "and" || name === "or") {
     if (args.length === 0) throw new UnsupportedPredicateError(`'${name}' expects at least one argument`)
@@ -336,7 +364,7 @@ function compileOrderBy(orderBy: unknown, pk: string, names: Set<string>): strin
   }
   const terms = orderBy.map((item) => {
     const { col, desc, nullsLast } = orderByTerm(item, names)
-    return `${col} ${desc ? "DESC" : "ASC"} NULLS ${nullsLast ? "LAST" : "FIRST"}`
+    return `${col} COLLATE BINARY ${desc ? "DESC" : "ASC"} NULLS ${nullsLast ? "LAST" : "FIRST"}`
   })
   // Final tie-break by pk, ascending whatever the order direction: @tanstack/db
   // breaks value ties by row key ascending (db-ivm `compareKeys`), comparing strings with `<`. Forced to BINARY: the pk
@@ -365,11 +393,12 @@ export interface SubsetQuery {
 
 /** Compile a full subset SELECT for a collection table (validated identifier).
  *  `columns` lists every column the `where` and `orderBy` name, for the caller to
- *  check against the table: this module has no handle on SQLite. */
+ *  check against the table: this module has no handle on SQLite. `usesLike` is for
+ *  the caller too, which knows whether LIKE is case-sensitive on its connection. */
 export function compileSubsetQuery(
   tbl: string,
   opts: SubsetQuery,
-): { sql: string; params: Array<unknown>; columns: Array<string> } {
+): { sql: string; params: Array<unknown>; columns: Array<string>; usesLike: boolean } {
   if (!IDENT.test(tbl)) throw new UnsupportedPredicateError(`invalid table name: ${tbl}`)
   let sql = `SELECT * FROM "${tbl}"`
   const params: Array<unknown> = []
@@ -428,5 +457,21 @@ export function compileSubsetQuery(
   if (params.some(valueTooLarge)) {
     throw new UnsupportedPredicateError(`a bound value is ${MAX_VALUE_BYTES} bytes or more`)
   }
-  return { sql, params, columns: [...names] }
+  // Values are bound and names are checked, so the text can only be the operator.
+  return { sql, params, columns: [...names], usesLike: sql.includes(" LIKE ?") }
+}
+
+/** The SELECTs that answer one read. With a cursor that is two: the rows that tie
+ *  with the boundary, all of them, then the next page, bounded by `limit`
+ *  (ADR-0003, ADR-0005). */
+export function compileRead(
+  tbl: string,
+  req: SubsetQuery & { cursor?: { whereFrom: unknown; whereCurrent: unknown } },
+): Array<ReturnType<typeof compileSubsetQuery>> {
+  const { pk, where, orderBy, limit, offset, cursor } = req
+  const selects =
+    cursor != null
+      ? [{ where: andPredicates(where, cursor.whereCurrent) }, { where: andPredicates(where, cursor.whereFrom), limit }]
+      : [{ where, limit, offset }]
+  return selects.map((s) => compileSubsetQuery(tbl, { pk, orderBy, ...s }))
 }

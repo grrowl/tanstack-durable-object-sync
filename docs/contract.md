@@ -85,6 +85,8 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 - Integers above 2^53 in SQLite columns (workerd).
 - Changes that ALTER TABLE makes to existing rows. Touch the rows with a synced update after it.
 - Transactions across objects, per-row read rules, server-assigned ids.
+- `gt`, `gte`, `lt` or `lte` between a text column and a number, or a number column and text that is
+  not a number.
 - Text order by locale on the server. Column-level patches (full rows are sent).
 - Protection of a `txId` from a party who already holds it. Ids are random and never sent to others.
 

@@ -13,9 +13,9 @@ const fn = (name: string, ...args: Array<unknown>) => ({ type: "func", name, arg
 
 describe("IR -> SQL compiler (M6)", () => {
   it("compiles comparison operators with bound params", () => {
-    expect(compileWhere(fn("eq", ref("body"), val("x")))).toEqual({ sql: `"body" = ?`, params: ["x"] })
-    expect(compileWhere(fn("gte", ref("n"), val(5)))).toEqual({ sql: `"n" >= ?`, params: [5] })
-    expect(compileWhere(fn("like", ref("body"), val("h%")))).toEqual({ sql: `"body" LIKE ?`, params: ["h%"] })
+    expect(compileWhere(fn("eq", ref("body"), val("x")))).toEqual({ sql: `("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null'))`, params: ["x"] })
+    expect(compileWhere(fn("gte", ref("n"), val(5)))).toEqual({ sql: `"n" COLLATE BINARY >= ?`, params: [5] })
+    expect(compileWhere(fn("like", ref("body"), val("h%")))).toEqual({ sql: `("body" LIKE ? AND typeof("body") IN ('text', 'null'))`, params: ["h%"] })
   })
 
   it("rejects a non-string `like` pattern (SQL would coerce, @tanstack/db would not — ADR-0013)", () => {
@@ -27,13 +27,13 @@ describe("IR -> SQL compiler (M6)", () => {
 
   it("compiles and/or/not with grouping", () => {
     const e = fn("and", fn("gt", ref("n"), val(5)), fn("not", fn("eq", ref("k"), val("z"))))
-    expect(compileWhere(e)).toEqual({ sql: `("n" > ? AND (NOT "k" = ?))`, params: [5, "z"] })
+    expect(compileWhere(e)).toEqual({ sql: `("n" COLLATE BINARY > ? AND (NOT ("k" COLLATE BINARY = ? AND typeof("k") IN ('text', 'null'))))`, params: [5, "z"] })
   })
 
   it("compiles `in` strings to one JSON parameter, whatever the list length", () => {
     // Membership agreement with @tanstack/db is pinned in in-list-parity.test.ts.
     expect(compileWhere(fn("in", ref("id"), val(["a", "b", "c"])))).toEqual({
-      sql: `("id" IN (SELECT value FROM json_each(?)) AND typeof("id") IN ('text', 'null'))`,
+      sql: `("id" COLLATE BINARY IN (SELECT value FROM json_each(?)) AND typeof("id") IN ('text', 'null'))`,
       params: [`["a","b","c"]`],
     })
     expect(compileWhere(fn("in", ref("id"), val(Array.from({ length: 3000 }, (_, i) => `k${i}`)))).params).toHaveLength(1)
@@ -66,7 +66,7 @@ describe("IR -> SQL compiler (M6)", () => {
     expect(compileWhere(fn("isNull", ref("body")))).toEqual({ sql: `"body" IS NULL`, params: [] })
     expect(compileWhere(fn("isUndefined", ref("body")))).toEqual({ sql: `0`, params: [] })
     expect(compileWhere(fn("or", fn("gt", ref("body"), val("a")), fn("isNull", ref("body")), fn("isUndefined", ref("body"))))).toEqual({
-      sql: `("body" > ? OR "body" IS NULL OR 0)`,
+      sql: `("body" COLLATE BINARY > ? OR "body" IS NULL OR 0)`,
       params: ["a"],
     })
     // Still validated: a non-column operand is rejected, not silently constant-folded.
@@ -77,7 +77,7 @@ describe("IR -> SQL compiler (M6)", () => {
   it("the supported 'not equal' is not(eq(...)), which lowers correctly", () => {
     // The canonical not-equal a @tanstack/db client emits — both floors agree on it.
     expect(compileWhere(fn("not", fn("eq", ref("body"), val("x"))))).toEqual({
-      sql: `(NOT "body" = ?)`,
+      sql: `(NOT ("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null')))`,
       params: ["x"],
     })
   })
@@ -99,7 +99,7 @@ describe("IR -> SQL compiler (M6)", () => {
       limit: 10,
       offset: 20,
     })
-    expect(q.sql).toBe(`SELECT * FROM "messages" WHERE "body" = ? ORDER BY "created_at" DESC NULLS FIRST, "id" COLLATE BINARY ASC LIMIT ? OFFSET ?`)
+    expect(q.sql).toBe(`SELECT * FROM "messages" WHERE ("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null')) ORDER BY "created_at" COLLATE BINARY DESC NULLS FIRST, "id" COLLATE BINARY ASC LIMIT ? OFFSET ?`)
     expect(q.params).toEqual(["x", 10, 20])
   })
 
@@ -117,13 +117,13 @@ describe("IR -> SQL compiler (M6)", () => {
         { expression: ref("id"), compareOptions: { direction: "asc" } },
       ],
     })
-    expect(q.sql).toBe(`SELECT * FROM "t" ORDER BY "body" DESC NULLS LAST, "id" ASC NULLS FIRST, "id" COLLATE BINARY ASC`)
+    expect(q.sql).toBe(`SELECT * FROM "t" ORDER BY "body" COLLATE BINARY DESC NULLS LAST, "id" COLLATE BINARY ASC NULLS FIRST, "id" COLLATE BINARY ASC`)
   })
 
   it("breaks value ties by pk ascending, whatever the order direction (bugbash F4-ties)", () => {
     // @tanstack/db's createKeyedComparator: value first, then row key ascending.
     const desc = compileSubsetQuery("t", { pk: "key", orderBy: [{ col: "body", dir: "desc" }], limit: 3 })
-    expect(desc.sql).toBe(`SELECT * FROM "t" ORDER BY "body" DESC NULLS FIRST, "key" COLLATE BINARY ASC LIMIT ?`)
+    expect(desc.sql).toBe(`SELECT * FROM "t" ORDER BY "body" COLLATE BINARY DESC NULLS FIRST, "key" COLLATE BINARY ASC LIMIT ?`)
     expect(() => compileSubsetQuery("t", { pk: "k; DROP", orderBy: [{ col: "body" }] })).toThrow(/pk column/)
   })
 

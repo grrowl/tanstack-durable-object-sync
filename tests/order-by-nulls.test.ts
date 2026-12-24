@@ -81,12 +81,9 @@ const strip = (o: Opts): Record<string, unknown> => Object.fromEntries(Object.en
 describe(`F4 bounded snapshot vs TanStack comparator`, () => {
   for (const indexed of [false, true]) {
     for (const c of cases) {
-      // bugbash F4-locale: SQLite BINARY cannot reproduce JS localeCompare.
-      // Accepted limitation, not a fix to come (ADR-0023 amendment 2026-11-17).
-      // Core masks the bad bounded SQL result by subsequently fetching the full subset.
+      // The server has no locale order (docs/contract.md, "Not promised"), so its first
+      // window can differ. Core then loads the whole subset, and the query is right.
       const locale = c.rows === caseRows && c.opts.stringSort !== "lexical"
-      let bounded: Array<string | null> | undefined
-      let expected: Array<string | null> | undefined
       it(`${c.name} index=${indexed}`, async () => {
         const opts = strip(c.opts) as Opts
         // TanStack's own answer over all rows.
@@ -110,22 +107,13 @@ describe(`F4 bounded snapshot vs TanStack comparator`, () => {
           await waitFor(() => got.size === K && boundedSnapshots.length > 0)
           const w = bodies(want)
           expect(w.length).toBe(K)
-          bounded = boundedSnapshots[0]!.map((row) => row.body)
-          expected = w
-          if (!locale) expect(bounded).toEqual(w)
+          if (!locale) expect(boundedSnapshots[0]!.map((row) => row.body)).toEqual(w)
           await waitFor(() => JSON.stringify(bodies(got)) === JSON.stringify(w))
           expect(bodies(got)).toEqual(w)
         } finally {
           t.close()
         }
       })
-      if (locale) {
-        // bugbash F4-locale: the SQL snapshot alone is wrong, even though core later recovers.
-        // Pinned on purpose: this fails the day the server matches the client's locale order.
-        it.fails(`${c.name} index=${indexed} bounded locale parity`, () => {
-          expect(bounded).toEqual(expected)
-        })
-      }
     }
   }
 

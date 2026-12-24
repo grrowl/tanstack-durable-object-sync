@@ -1,4 +1,4 @@
-import { createCollection, createLiveQueryCollection, ilike } from "@tanstack/db"
+import { createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -199,11 +199,11 @@ const APP_CASES: Array<AppCase> = [
       }),
   },
   {
-    name: "on-demand live query with an unsupported predicate (ilike): preload() rejects",
+    name: "on-demand live query on a column the table does not have: preload() rejects",
     run: () =>
       withTransport("sync", async (t) => {
         const messages = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" }))
-        const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => ilike(m.body, "%b%")))
+        const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => eq((m as unknown as { nope: string }).nope, "b1")))
         return { o: await outcome(q.preload()) }
       }),
   },

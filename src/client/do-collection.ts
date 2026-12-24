@@ -25,7 +25,7 @@ import {
   type CollectionConfig,
 } from "@tanstack/db"
 import { encode as codecEncode } from "../wire/codec.ts"
-import { columnRefProblem } from "../wire/column-ref.ts"
+import { compileRead, UnsupportedPredicateError } from "../server/sql-compiler.ts"
 import type { MutOp, RowOp } from "../wire/frames.ts"
 import type { RowChange, SubHandler, Transport } from "./transport.ts"
 
@@ -86,15 +86,17 @@ interface LoadSubsetOptions {
   signal?: AbortSignal
 }
 
-/** True when the server can sort by every term of `orderBy`: each term orders by
- *  a column ref in the one shape the server reads (`columnRefProblem`, ADR-0013
- *  amendment 2026-11-17). @tanstack/db sends a nested field as a longer path,
- *  which the server refuses. */
-function serverCanSort(orderBy: unknown): boolean {
-  return (
-    Array.isArray(orderBy) &&
-    orderBy.every((t) => typeof t === "object" && t !== null && columnRefProblem((t as { expression?: unknown }).expression) === null)
-  )
+/** True when the server can read `o` exactly as asked: its own compiler accepts it.
+ *  The names only fill in for the server's own. What only the server knows (the
+ *  table's columns, its LIKE setting) it still refuses. */
+function serverCanRead(o: LoadSubsetOptions): boolean {
+  try {
+    compileRead("t", { ...o, pk: "id" })
+    return true
+  } catch (e) {
+    if (e instanceof UnsupportedPredicateError) return false
+    throw e
+  }
 }
 
 /** The top-level conjuncts of a `where`, flattened through nested `and`s. */
@@ -103,27 +105,21 @@ function conjuncts(e: unknown): Array<unknown> {
   return f?.type === "func" && f.name === "and" && Array.isArray(f.args) ? f.args.flatMap(conjuncts) : [e]
 }
 
-/** True when `node` holds a column ref the server cannot read (`columnRefProblem`). */
-function holdsUnreadableRef(node: unknown): boolean {
-  if (typeof node !== "object" || node === null) return false
-  const n = node as { type?: unknown; args?: unknown }
-  if (n.type === "ref") return columnRefProblem(node) !== null
-  return n.type === "func" && Array.isArray(n.args) && n.args.some(holdsUnreadableRef)
-}
-
 /** A `where` the server can read that every row of `where` matches
- *  (ADR-0023 amendment 2026-11-17). A top-level conjunct that holds a ref the
- *  server cannot read is dropped; any other node that holds one is dropped
- *  whole, as the conjunct it is part of, so nothing is widened inside an `or` or
- *  a `not`. `where` itself when nothing is dropped, `undefined` when nothing is
- *  left. The rebuilt `and` keeps the original node's keys in order, so a request
- *  key matches core's own request for the same conjuncts. Operators off the
- *  floor are not touched: the server still refuses them. */
+ *  (ADR-0023 amendment 2026-11-17): each top-level conjunct is kept if the server
+ *  can read it beside the ones kept before it, and dropped whole if not, so
+ *  nothing is widened inside an `or` or a `not`. `where` itself when nothing is
+ *  dropped, `undefined` when nothing is left. The rebuilt `and` keeps the original
+ *  node's keys in order, so a request key matches core's own request for the same
+ *  conjuncts. */
 function readableWhere(where: unknown): unknown {
-  if (!holdsUnreadableRef(where)) return where
-  const kept = conjuncts(where).filter((c) => !holdsUnreadableRef(c))
-  if (kept.length <= 1) return kept[0]
-  return { ...(where as object), args: kept }
+  if (serverCanRead({ where })) return where
+  const all = (args: Array<unknown>): unknown => (args.length <= 1 ? args[0] : { ...(where as object), args })
+  let kept: Array<unknown> = []
+  for (const c of conjuncts(where)) {
+    if (serverCanRead({ where: all([...kept, c]) })) kept = [...kept, c]
+  }
+  return all(kept)
 }
 
 function compilePredicate(where: unknown): (row: Record<string, unknown>) => boolean {
@@ -464,8 +460,8 @@ export function doCollectionOptions(opts: {
       // `base AND whereCurrent` (ties, unbounded) and `base AND whereFrom` (next page,
       // bounded by `limit`) and reads both at one moment (ADR-0003).
       //
-      // A request the server cannot read as asked (see `sendable`) has a cursor
-      // built from the same order, which it cannot read either: the page is then
+      // When the server cannot read the request as asked (see `sendable`), or not
+      // with the cursor's own conditions added, the page is
       // the whole readable `where` subset, with no cursor, order or limit. When the
       // covering watch was opened with no limit, it already holds every row of its
       // `where`, and so of this request's: nothing to fetch.
@@ -475,24 +471,22 @@ export function doCollectionOptions(opts: {
         if (!cover) throw new Error(`on-demand '${table}': a cursor request with no subscription on its where`)
         if (cover.whole) return cover.accepted
         const { whereFrom, whereCurrent } = o.cursor!
-        const exact = where === o.where && serverCanSort(o.orderBy)
-        const page = exact ? { where, cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit } : { where }
+        const asked = { where, cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit }
+        const page = where === o.where && serverCanRead(asked) ? asked : { where }
         await loadPage(cover, page, () => o.signal?.aborted === true)
       }
 
       /** The request as it is sent (ADR-0023 amendment 2026-11-17): one the
        *  server can read that holds every row core asked for. The client
        *  filters, sorts and cuts the rows it holds, so a wider request gives the
-       *  same query. When the server cannot sort by the `orderBy`, or cannot read
-       *  part of the `where` (`readableWhere`), the request is for the whole
-       *  readable `where` subset: no `orderBy`, `limit` or `offset` (a limit over a
-       *  wider `where` could miss rows of the narrower one). Decided here, once, so
+       *  same query. When the server cannot read the request as asked, it is for the
+       *  whole readable `where` subset (`readableWhere`): no `orderBy`, `limit` or
+       *  `offset` (a limit over a wider `where` could miss rows of the narrower one). Decided here, once, so
        *  the request key, the watch, the covered fetch and the SSR read all see
        *  the same request. */
       const sendable = (o: LoadSubsetOptions): LoadSubsetOptions => {
-        const where = readableWhere(o.where)
-        if (where === o.where && (o.orderBy == null || serverCanSort(o.orderBy))) return o
-        return { where, signal: o.signal }
+        if (serverCanRead(o)) return o
+        return { where: readableWhere(o.where), signal: o.signal }
       }
 
       /** Give up an acquisition: its place in the map and its pin. */

@@ -56,7 +56,7 @@ function unchecked(tbl: string, q: Q): { sql: string; params: Array<unknown> } {
     params.push(...w.params)
   }
   sql += q.orderBy
-    ? ` ORDER BY ${q.orderBy.map((c) => `"${c}" ASC NULLS FIRST`).join(", ")}, "id" COLLATE BINARY ASC`
+    ? ` ORDER BY ${q.orderBy.map((c) => `"${c}" COLLATE BINARY ASC NULLS FIRST`).join(", ")}, "id" COLLATE BINARY ASC`
     : " ORDER BY rowid"
   if (q.limit != null) (sql += " LIMIT ?"), params.push(q.limit)
   else if (q.offset != null) sql += " LIMIT -1"
@@ -155,7 +155,7 @@ describe("on these shapes the compiler accepts no statement SQLite rejects for a
       { label: "not^k empty in", cases: k(93, 100, (i) => nest(i, fn("in", ref("body"), val([])))) },
       { label: "not^k in of three kinds", cases: k(90, 97, (i) => nest(i, fn("in", ref("n"), val(["a", 1, 1.5])))) },
       // Cause A: a subquery anywhere in the `where` adds a level to all of it.
-      { label: "and(in, not^k eq)", cases: k(93, 100, (i) => fn("and", inS, nest(i, eqc("body", "x")))) },
+      { label: "and(in, not^k eq)", cases: k(90, 100, (i) => fn("and", inS, nest(i, eqc("body", "x")))) },
       { label: "or(eq × k, in)", cases: k(93, 100, (i) => fn("or", ...range(1, i).map((j) => eqc("body", `k${j}`)), inS)) },
       { label: "and(in mixed, isNull, or of k eq)", cases: k(92, 99, (i) => fn("and", inMixed, isNull("n"), orEq(i))) },
       // Cause B: a MULTI-INDEX OR plan rebuilds the other conjuncts deeper.
@@ -204,14 +204,13 @@ describe("on these shapes the compiler accepts no statement SQLite rejects for a
     await expectSafeEdges([{ label: "balanced or", cases: range(n - 3, n + 1).map((c) => ({ where: balanced(c) })), tables: ["m"], slack: 1 }])
   })
 
-  it("one bound value (2 200 000 bytes): a JSON list, a string, bytes", async () => {
+  it("one bound value (2 200 000 bytes): a JSON list, a string", async () => {
     await expectSafeEdges([
       // `["…"]` adds 4 bytes around the string.
       { label: "in list of one long string", cases: [2_199_998, 2_199_999, 2_200_000, 2_200_001].map((b) => ({ where: fn("in", ref("id"), val(["x".repeat(b - 4)])) })), slack: 1 },
       { label: "in list of 7-digit integers", cases: [274_998, 274_999, 275_000, 275_001].map((c) => ({ where: fn("in", ref("n"), val(Array(c).fill(1234567))) })), slack: 1 },
       // "é" is 2 bytes of UTF-8.
       { label: "eq string", cases: [1_099_999, 1_100_000, 1_100_001].map((c) => ({ where: eqc("body", "é".repeat(c)) })), slack: 1 },
-      { label: "eq bytes", cases: [2_199_999, 2_200_000, 2_200_001].map((b) => ({ where: eqc("body", new Uint8Array(b)) })), slack: 1 },
     ])
   })
 

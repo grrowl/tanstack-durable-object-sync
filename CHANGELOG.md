@@ -67,6 +67,14 @@ Before 1.0, the public API changed between 0.x releases.
   `onCommit()` follows it. The new `onError` gets every failure. `onRestart` is gone and
   `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
   nothing, and `Transport` no longer has `connect()`.
+- **An eager collection's `where` is refused if the server would match other rows than the
+  client.** This is new for a `like` pattern with a `_`, and for a comparison with a `Date`, a
+  boolean, `NaN` or bytes. Compare with a string or a number instead.
+- **`like` on a host with its own base class needs `configure({ caseSensitiveLike: true })`.**
+  Without it a query that uses `like` is refused, because SQLite ignores case there.
+- **An index with its own collation no longer serves a synced query.** Every column is
+  compared and sorted by its exact text. If you index a `COLLATE NOCASE` column, add an
+  index with `COLLATE BINARY`.
 - **Raw clients only: the frames changed.** A `sub` carries `token: { logId, seq }` in place of
   `since`. `reset` always names its subscription, and a snapshot always follows it. Only
   `snap-end` and `uptodate` carry a `seq`. `snap` has no `key`. A refused `sub` or `fetch` is
@@ -75,6 +83,11 @@ Before 1.0, the public API changed between 0.x releases.
 ### Added
 
 - **Server rendering is stable.** It was experimental.
+- **An on-demand query works with any condition the client can check.** A function on a column
+  such as `upper()`, `ilike`, a `like` pattern over 50 bytes and a query over a limit of
+  SQLite used to be refused. Now the client checks each part of an `and` that the server
+  cannot read. The query loads every row the rest of its `where` matches, or the whole
+  collection when nothing else is left.
 - **`readSyncSnapshot` takes a `cursor`** and answers the whole page as of one moment. A render
   used to read such a page in two parts, and a row could move between them.
 - **`ReadRejectedError`**, and the types `ReadErrorCode` and `RowChange`.
@@ -131,6 +144,14 @@ Before 1.0, the public API changed between 0.x releases.
   column added after the render never reached the browser.
 - **A server render does not use a read whose query was released.** Its answer could put a
   deleted row into the next query.
+- **The server matches the same rows as the client.** SQLite read some conditions in another
+  way, so a row could be missing, or show and then go at its next change:
+  - a `_` in a `like` pattern matched an emoji;
+  - `like` matched numbers and bytes as if they were text;
+  - `eq` found the text `"1.0"` for the number 1, and the number 1 for the text `"1"`;
+  - a `Date`, a boolean or `NaN` to compare with became another value;
+  - a column with `COLLATE NOCASE` or `RTRIM` was compared and sorted by that collation;
+  - `like` ignored case on a host with its own base class.
 - **A reconnect after the change log was emptied by its age limit** no longer loads everything
   again when nothing was missed.
 

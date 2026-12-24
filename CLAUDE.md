@@ -43,7 +43,8 @@ with fewer concepts wins.
 - `server/broadcast.ts`: queued changes per socket. One timer, only while something waits.
 - `server/dedup.ts`: receipts by `txId`.
 - `server/subscriptions.ts`: live subscriptions, in memory and stored for a wake.
-- `server/sql-compiler.ts`: a query to SQL, or a refusal.
+- `server/sql-compiler.ts`: a query to SQL, or a refusal. The on-demand client asks it too, so
+  it imports nothing from workerd.
 - `server/standard-schema.ts`: the Standard Schema types, copied in.
 - `client/transport.ts`: `WebSocketTransport`: the socket, tokens, retries, time limits.
 - `client/do-collection.ts`: `doCollectionOptions`: eager and on-demand collections.

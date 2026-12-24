@@ -1,7 +1,5 @@
 // The one shape of a column reference the server reads (ADR-0013 amendment
-// 2026-11-17, column references). Shared by the compiler, which refuses any
-// other shape, and the on-demand adapter, which does not send an `orderBy` the
-// server would refuse (ADR-0023 amendment 2026-11-17).
+// 2026-11-17, column references). The compiler refuses any other shape.
 
 /** A name the server can quote as an SQL identifier. */
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/

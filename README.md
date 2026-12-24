@@ -744,6 +744,8 @@ These are the things [the contract](./docs/contract.md) does not promise.
   upgrade and at each server render. Use more objects for finer rules.
 - **Ids chosen by the server.** The client chooses the id, so that the optimistic row and
   the confirmed row are the same row.
+- **`gt`, `gte`, `lt` and `lte` across kinds**: a text column compared with a number, or a
+  number column with text that is not a number. The server and the client can disagree.
 - **Text order by locale on the server.** It sorts text by bytes. See the note on
   text ordering above.
 - **Updates of single columns.** A changed row is sent whole.
@@ -761,10 +763,11 @@ an empty result. These are the cases to know:
 
 - A `where` or `orderBy` on a column that the table does not have. The name must have the
   same letter case as in the table, and `rowid` is refused too.
-- A `like` pattern over 50 bytes, which is a limit of SQLite in a Durable Object. A search
-  box that builds `%term%` can take 48 ASCII characters, or 16 Chinese characters.
-- An eager collection's own `where` on a nested field, such as `m.title.length`. In an
-  on-demand query it works, but loads more rows (see the note above).
+- An eager collection's own `where` with a condition the server cannot read exactly as the
+  client does: a nested field, a function on a column such as `upper()`, `ilike`, a `like`
+  pattern with a `_` or over 50 bytes, or a comparison with a `Date`, a boolean or bytes. In
+  an on-demand query it works, but the query loads every row the rest of its `where`
+  matches, or the whole collection when nothing else is left.
 
 A `txId` you supply may be at most 256 bytes. A longer one is rejected with
 `LIMIT_EXCEEDED`.
