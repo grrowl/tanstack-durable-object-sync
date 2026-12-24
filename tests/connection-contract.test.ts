@@ -526,20 +526,85 @@ describe("one failure path", () => {
     t.close()
   })
 
-  it("a live subscription whose catch-up never comes gets another socket, not silence", async () => {
-    const { t, sockets } = fakes({ timeoutMs: 60 })
-    const a = reader()
-    t.subscribe("a", "messages", a.handler)
-    await t.connect()
-    sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "3" })
-    sockets[0]!.drop(1006)
-    await expect.poll(() => sockets.length).toBe(2) // says hello, answers nothing else
-    await expect.poll(() => sockets.length).toBe(3)
-    sockets[2]!.frame({ t: "uptodate", sub: "a", seq: "4" })
-    await sleep(100)
-    expect(sockets.length).toBe(3) // answered: its clock has stopped
-    expect(a.errors).toEqual([])
-    t.close()
+  describe("a live subscription after a drop", () => {
+    /** Loaded on socket 1, which then drops. `later` scripts the ones after it. */
+    async function dropped(timeoutMs: number, later: (f: Fake) => void, opts: Partial<TransportOptions> = {}) {
+      const x = fakes({ timeoutMs, prepare: (f, n) => void (n > 1 && later(f)), ...opts })
+      const a = reader()
+      x.t.subscribe("a", "messages", a.handler)
+      await x.t.connect()
+      x.sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "3" })
+      const at = Date.now()
+      x.sockets[0]!.drop(1006)
+      return { ...x, a, elapsed: () => Date.now() - at }
+    }
+
+    it("fails when the peer opens sockets but never says hello", async () => {
+      const { t, a, sockets, elapsed } = await dropped(80, (f) => (f.onSend = undefined))
+      expect((await a.failed).message).toMatch(/no answer within 80 ms/)
+      expect(elapsed()).toBeLessThan(1000)
+      await sleep(100)
+      expect(sockets.length).toBeLessThanOrEqual(3) // nothing is waiting any more
+      t.close()
+    })
+
+    it("fails when each new socket says hello and then dies: one limit, from the first that opened", async () => {
+      const { t, a, sockets, elapsed } = await dropped(150, (f) => {
+        f.onSend = (x) => void (x.t === "hello" ? queueMicrotask(() => f.hello()) : setTimeout(() => f.drop(1006), 20))
+      })
+      await a.failed
+      expect(elapsed()).toBeLessThan(1000)
+      expect(sockets.length).toBeGreaterThan(3)
+      t.close()
+    })
+
+    it("fails when the catch-up never ends, and gives up that socket without calling it healthy", async () => {
+      const attempts: Array<number> = []
+      const { t, a, sockets } = await dropped(60, () => {}, { reconnectDelay: (n) => (attempts.push(n), 1) })
+      await expect.poll(() => sockets.length).toBe(2)
+      const realNow = Date.now.bind(Date)
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000) // it has been open for a minute
+      expect((await a.failed).message).toMatch(/no answer within 60 ms/)
+      expect(sockets[1]!.closed).toBe(true) // a reload gets another socket, not this silent one
+      expect(attempts).toEqual([1, 2])
+      t.close()
+    })
+
+    it("waits as long as the policy says while no socket opens, then has its whole limit", async () => {
+      let down = false
+      const link = fakes({ timeoutMs: 300 })
+      const open = (link.t as unknown as { open: () => WebSocketLike }).open
+      Object.assign(link.t, { open: () => (down ? Promise.reject(new Error("offline")) : open()) })
+      const a = reader()
+      link.t.subscribe("a", "messages", a.handler)
+      await link.t.connect()
+      link.sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "3" })
+      down = true
+      link.sockets[0]!.drop(1006)
+      await sleep(400) // past the limit, and still only an outage
+      expect(a.errors).toEqual([])
+      down = false
+      await expect.poll(() => link.sockets[1]?.sent.length).toBe(2)
+      await sleep(120)
+      link.sockets[1]!.frame({ t: "uptodate", sub: "a", seq: "4" })
+      await sleep(320)
+      expect(a.errors).toEqual([])
+      link.t.close()
+    })
+
+    it("is left alone once it has caught up, and the next drop starts a new limit", async () => {
+      const { t, a, sockets } = await dropped(300, () => {})
+      for (const n of [2, 3]) {
+        await expect.poll(() => sockets[n - 1]?.sent.length).toBe(2)
+        await sleep(140) // two of these are longer than one limit
+        sockets[n - 1]!.frame({ t: "uptodate", sub: "a", seq: String(n + 2) })
+        if (n === 2) sockets[1]!.drop(1006)
+      }
+      await sleep(320)
+      expect(sockets.length).toBe(3)
+      expect(a.errors).toEqual([])
+      t.close()
+    })
   })
 
   it("a handler that throws does not keep the others from hearing", async () => {

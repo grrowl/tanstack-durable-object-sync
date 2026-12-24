@@ -175,7 +175,7 @@ export type ReconnectDelayFn = (attempt: number, closeCode?: number, closeReason
  *  counter (ADR-0016 §3, amendment 2026-11-17). A successful open is not proof
  *  of health: a server that accepts and then closes would otherwise hold every
  *  client at attempt 1 forever. The faults this guards against close within
- *  the first round trips. Kept apart from `timeoutMs`, which apps tune for other
+ *  the first round trips, or leave a catch-up unanswered. Kept apart from `timeoutMs`, which apps tune for other
  *  reasons. Compared when the socket goes away: no timer. */
 const HEALTHY_OPEN_MS = 5_000
 
@@ -231,8 +231,10 @@ interface Subscription {
    *  it. Until then a sub given an explicit `since` (SSR hydration) resumes from
    *  THAT, and any other restarts from a snapshot. */
   bootstrapped: boolean
-  /** Runs while this sub waits for a terminal. */
-  timer: ReturnType<typeof setTimeout>
+  /** Runs while this sub waits for a terminal: a first read from its
+   *  registration, a live one from the first socket that opened after a drop.
+   *  Later sockets do not restart it. */
+  timer: ReturnType<typeof setTimeout> | null
 }
 
 interface Page {
@@ -253,9 +255,9 @@ interface Write {
 }
 
 /** Remove a pending entry and stop its clock. */
-function take<T extends { timer: ReturnType<typeof setTimeout> }>(map: Map<string, T>, id: string): T | undefined {
+function take<T extends { timer: ReturnType<typeof setTimeout> | null }>(map: Map<string, T>, id: string): T | undefined {
   const entry = map.get(id)
-  if (entry) clearTimeout(entry.timer)
+  if (entry?.timer) clearTimeout(entry.timer)
   map.delete(id)
   return entry
 }
@@ -447,6 +449,9 @@ export class WebSocketTransport<Api = unknown> {
       const adopt = (ws: WebSocketLike): void => {
         socket = ws
         if (!waiting) return closeQuietly(ws)
+        // The server can be reached, so from here on a live sub that stays without
+        // its catch-up is stale without a sign.
+        for (const [subId, sub] of this.subs) this.startLimit(subId, sub)
         // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
         // binary frames arrive as ArrayBuffer (workerd already does). Without this
         // no frame decodes, and each one would drop the socket.
@@ -502,10 +507,6 @@ export class WebSocketTransport<Api = unknown> {
       if (sub.sent && !sub.bootstrapped && sub.frame.since === undefined) guarded(() => sub.handler.onRestart?.())
       if (this.ws !== ws) return
       if (this.subs.get(subId) !== sub) continue
-      if (sub.bootstrapped) {
-        // A catch-up that never ends would leave the rows stale without a sign.
-        sub.timer = setTimeout(() => this.lost(new Error(`no catch-up within ${this.timeoutMs} ms`)), this.timeoutMs)
-      }
       this.sendSub(sub)
     }
     for (const [txId, w] of [...this.writes]) if (this.ws === ws) this.sendWrite(txId, w)
@@ -526,8 +527,8 @@ export class WebSocketTransport<Api = unknown> {
     const ws = this.ws
     this.ws = null
     closeQuietly(ws)
-    if (Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
-    for (const sub of this.subs.values()) if (sub.bootstrapped) clearTimeout(sub.timer)
+    const silent = [...this.subs.values()].some((sub) => sub.bootstrapped && sub.timer !== null)
+    if (!silent && Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
     for (const id of this.pages.keys()) {
       take(this.pages, id)!.reject(new Error(`connection lost before the page arrived: ${id}`, { cause }))
     }
@@ -609,10 +610,11 @@ export class WebSocketTransport<Api = unknown> {
       frame: { t: "sub", subId, collection, where, orderBy, limit, since },
       sent: false,
       bootstrapped: false,
-      timer: setTimeout(() => this.failSub(subId, sub, this.timeLimit(`subscription '${subId}'`)), this.timeoutMs),
+      timer: null,
     }
     take(this.subs, subId)
     this.subs.set(subId, sub)
+    this.startLimit(subId, sub)
     const refusal = this.ended ?? this.unsendable(sub.frame)
     if (refusal) queueMicrotask(() => this.failSub(subId, sub, refusal))
     else if (this.ws) this.sendSub(sub)
@@ -622,6 +624,16 @@ export class WebSocketTransport<Api = unknown> {
   unsubscribe(subId: string): void {
     const sub = take(this.subs, subId)
     if (sub?.sent && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
+  }
+
+  /** Give `sub` its time limit, unless it is running already. */
+  private startLimit(subId: string, sub: Subscription): void {
+    sub.timer ??= setTimeout(() => {
+      const error = this.timeLimit(`subscription '${subId}'`)
+      // The peer left a catch-up unanswered: whoever reads next needs another socket.
+      if (sub.bootstrapped) this.lost(error)
+      this.failSub(subId, sub, error)
+    }, this.timeoutMs)
   }
 
   /** The one way a subscription ends by itself. */
@@ -838,7 +850,8 @@ export class WebSocketTransport<Api = unknown> {
   private answered(subId: string): Subscription | undefined {
     const sub = this.subs.get(subId)
     if (sub) {
-      clearTimeout(sub.timer)
+      if (sub.timer) clearTimeout(sub.timer)
+      sub.timer = null
       sub.bootstrapped = true
     }
     return sub
