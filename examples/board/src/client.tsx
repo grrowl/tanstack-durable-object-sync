@@ -10,7 +10,7 @@
 // bumped upserts into the collection and is never evicted. That gap IS the
 // deferred "bounded-window maintenance under churn" limitation, made visible.
 
-import { BTreeIndex, createCollection } from "@tanstack/db"
+import { BTreeIndex, createCollection, type Transaction } from "@tanstack/db"
 import { useLiveInfiniteQuery } from "@tanstack/react-db"
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -43,6 +43,7 @@ const PAGE = 50
 
 function Board({ total }: { total: number }): JSX.Element {
   const [firehose, setFirehose] = useState(false)
+  const [error, setError] = useState("")
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // Window grows via setWindow -> cursor loadSubset (scroll-back). No .limit():
@@ -67,15 +68,20 @@ function Board({ total }: { total: number }): JSX.Element {
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) fetchNextPage()
   }
 
-  const vote = (t: Task): void => void tasks.update(t.id, (d) => { d.votes += 1; d.updated_at = Date.now() })
+  // Every write is optimistic. If it fails, the change is taken back, so say why.
+  const save = (tx: Transaction<any>): void => {
+    setError("")
+    tx.when("settled").catch((e: Error) => setError(`Could not save: ${e.message}`))
+  }
+  const vote = (t: Task): void => save(tasks.update(t.id, (d) => { d.votes += 1; d.updated_at = Date.now() }))
   const star = (t: Task): void =>
-    void tasks.update(t.id, (d) => {
+    save(tasks.update(t.id, (d) => {
       d.title = d.title.startsWith("★ ") ? d.title : `★ ${d.title}`
       d.updated_at = Date.now()
-    })
-  const del = (t: Task): void => void tasks.delete(t.id)
+    }))
+  const del = (t: Task): void => save(tasks.delete(t.id))
   const add = (): void =>
-    void tasks.insert({ id: ulid(), title: `New ${ulid().slice(-4)}`, status: "open", votes: 0, updated_at: Date.now() })
+    save(tasks.insert({ id: ulid(), title: `New ${ulid().slice(-4)}`, status: "open", votes: 0, updated_at: Date.now() }))
 
   const rows = data ?? []
 
@@ -133,6 +139,7 @@ function Board({ total }: { total: number }): JSX.Element {
         )}
       </div>
       {isSyncError && <p role="alert">Some tasks could not be loaded or updated. The list may be out of date.</p>}
+      {error && <p role="alert">{error}</p>}
       <p style={{ color: "#999", fontSize: 12 }}>
         scroll to load older pages (cursor fetch){hasNextPage ? "" : " · end"}
       </p>

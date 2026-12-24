@@ -34,13 +34,18 @@ function App(): JSX.Element {
     q.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"),
   )
   const [text, setText] = useState("")
-  const [clearFailed, setClearFailed] = useState("")
+  const [error, setError] = useState("")
 
   const send = (): void => {
     const content = text.trim()
     if (!content) return
-    // Optimistic: appears instantly, confirmed on the single stream.
-    messages.insert({ id: ulid(), author: user, content, created_at: Date.now() })
+    setError("")
+    // Optimistic: appears instantly, confirmed on the single stream. If it fails,
+    // the row is taken back, so say why.
+    messages
+      .insert({ id: ulid(), author: user, content, created_at: Date.now() })
+      .when("settled")
+      .catch((e: Error) => setError(`Could not send the message: ${e.message}`))
     setText("")
   }
 
@@ -50,12 +55,12 @@ function App(): JSX.Element {
   // via the live query), and resolves with the count it removed. It rejects when
   // the server cannot be reached or says no.
   const clear = async (): Promise<void> => {
-    setClearFailed("")
+    setError("")
     try {
       const { deleted } = await transport.call.clearRoom()
       console.log(`cleared ${deleted} message(s)`)
     } catch (e) {
-      setClearFailed(`Could not clear the room: ${(e as Error).message}`)
+      setError(`Could not clear the room: ${(e as Error).message}`)
     }
   }
 
@@ -100,7 +105,7 @@ function App(): JSX.Element {
         )}
       </div>
       {isSyncError && <p role="alert">Live updates have stopped. Reload the page to see new messages.</p>}
-      {clearFailed && <p role="alert">{clearFailed}</p>}
+      {error && <p role="alert">{error}</p>}
       <form
         onSubmit={(e) => {
           e.preventDefault()

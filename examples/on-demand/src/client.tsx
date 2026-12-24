@@ -54,11 +54,17 @@ function App(): JSX.Element {
   const [open, setOpen] = useState<string>("A")
   const [addCat, setAddCat] = useState<string>("A")
   const [text, setText] = useState("")
+  const [error, setError] = useState("")
 
   const add = (): void => {
     const t = text.trim()
     if (!t) return
-    items.insert({ id: ulid(), category: addCat, text: t, created_at: Date.now() })
+    setError("")
+    // Optimistic. If it fails, the row is taken back, so say why.
+    items
+      .insert({ id: ulid(), category: addCat, text: t, created_at: Date.now() })
+      .when("settled")
+      .catch((e: Error) => setError(`Could not add the item: ${e.message}`))
     setText("")
   }
 
@@ -103,6 +109,7 @@ function App(): JSX.Element {
           add
         </button>
       </form>
+      {error && <p role="alert">{error}</p>}
     </div>
   )
 }
