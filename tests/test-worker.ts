@@ -178,6 +178,8 @@ export const testSchema = sync.schema({
     boom: sync.command()(() => {
       throw new Error("command boom")
     }),
+    // A result the binary wire cannot carry.
+    wideResult: sync.command()(() => 2n ** 64n),
     // Carries an args Standard Schema — exercises command-args validation. As for
     // a mutation, a validation failure surfaces to the client with its reason and a
     // VALIDATION code (uniform surfacing; ADR-0014 revises ADR-0012 D3).

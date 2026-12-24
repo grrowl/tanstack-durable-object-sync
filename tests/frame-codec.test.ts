@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest"
+import { IR } from "@tanstack/db"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 
 // WHY: the codec is the contract between server and client. A frame that
-// doesn't round-trip is a desync. Both codecs (binary default, JSON debug) must
-// be interchangeable — identical fidelity — so switching transports can never
-// change behaviour. Value-type fidelity matters because row payloads carry
-// Date/bigint/bytes that bare JSON silently corrupts (ADR-0001 D1/D17).
+// doesn't round-trip is a desync. Both codecs (binary default, JSON debug)
+// accept and refuse the same values. They differ in two: binary delivers
+// `undefined` as `null` and `-0` as `0`, and JSON keeps both. Value-type
+// fidelity matters because row payloads carry Date/bigint/bytes that bare JSON
+// silently corrupts (ADR-0001 D1/D17).
 
 const clientFrames: Array<ClientFrame> = [
   { t: "sub", subId: "s1", collection: "messages", since: "42" },
@@ -88,6 +90,52 @@ for (const binary of [true, false]) {
       // whole frame allocation behind a small BLOB.
       if (encoded instanceof Uint8Array) encoded.fill(0)
       expect(Array.from(payload as Uint8Array)).toEqual([1, 2, 254])
+    })
+
+    it("carries every bigint of 64 bits, signed or unsigned, and refuses a wider one", () => {
+      // MessagePack writes the low 64 bits, so 2^64 used to arrive as 0.
+      const result = [-(2n ** 63n), 2n ** 63n - 1n, 2n ** 64n - 1n]
+      const f: ServerFrame = { t: "committed", txId: "t", seq: "1", result }
+      expect(codec.decode(codec.encode(f))).toEqual(f)
+      for (const wide of [2n ** 64n, -(2n ** 63n) - 1n]) {
+        expect(() => codec.encode({ ...f, result: { n: [wide] } })).toThrow(/cannot encode a bigint/)
+      }
+    })
+
+    it("refuses a value outside the domain, however deep it sits", () => {
+      class Money {
+        cents = 5
+      }
+      const refused: Array<[string, unknown]> = [
+        ["Map", new Map([["a", 1]])],
+        ["Set", new Set([1])],
+        ["RegExp", /x/],
+        ["Int16Array", new Int16Array([1])],
+        ["DataView", new DataView(new ArrayBuffer(1))],
+        ["function", () => 1],
+        ["symbol", Symbol("x")],
+        ["Money", new Money()],
+        ["invalid Date", new Date(NaN)],
+        ["__proto__", JSON.parse('{"__proto__":{"a":1}}')],
+      ]
+      for (const [name, value] of refused) {
+        const encode = () => codec.encode({ t: "call", txId: "t", name: "c", args: { list: [value] } })
+        expect(encode, name).toThrow(TypeError)
+        expect(encode, name).toThrow(new RegExp(`cannot encode an? .*${name}`))
+      }
+    })
+
+    it("carries @tanstack/db's expression nodes, but not a refused value inside one", () => {
+      // The nodes of a `where` are class instances, the only ones allowed.
+      const where = (value: unknown) => new IR.Func("eq", [new IR.PropRef(["id"]), new IR.Value(value)])
+      const sub = (value: unknown): ClientFrame => ({ t: "sub", subId: "s", collection: "c", where: where(value) })
+      expect(codec.decode(codec.encode(sub("a")))).toEqual({
+        t: "sub",
+        subId: "s",
+        collection: "c",
+        where: { type: "func", name: "eq", args: [{ type: "ref", path: ["id"] }, { type: "val", value: "a" }] },
+      })
+      expect(() => codec.encode(sub(new Map()))).toThrow(/cannot encode a Map/)
     })
 
     it(`encodes as ${binary ? "Uint8Array" : "string"}`, () => {
