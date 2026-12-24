@@ -82,7 +82,8 @@ function App(): JSX.Element {
   const notes = mine.data
 
   const [text, setText] = useState("")
-  const [commandFailed, setCommandFailed] = useState("")
+  const [error, setError] = useState("")
+  const saveFailed = (e: Error): void => setError(`Could not save: ${e.message}`)
 
   // The DO never joins/aggregates (ADR-0001) — a cross-DO view is assembled
   // HERE, client-side, by merging two live queries (one per DO) into a single
@@ -100,32 +101,37 @@ function App(): JSX.Element {
   const post = (): void => {
     const content = text.trim()
     if (!content) return
-    // Optimistic typed insert on the RoomDO collection.
-    messages.insert({ id: ulid(), author: user, content, created_at: Date.now() })
+    setError("")
+    // Optimistic typed insert on the RoomDO collection. If it fails, the row is taken back.
+    messages.insert({ id: ulid(), author: user, content, created_at: Date.now() }).when("settled").catch(saveFailed)
     setText("")
   }
 
   // Drop a notification into MY inbox DO (optimistic insert; read = 0).
   const notify = (): void => {
-    notifications.insert({
-      id: ulid(),
-      user,
-      kind: "ping",
-      body: `hello at ${new Date().toLocaleTimeString()}`,
-      read: 0,
-      created_at: Date.now(),
-    })
+    setError("")
+    notifications
+      .insert({
+        id: ulid(),
+        user,
+        kind: "ping",
+        body: `hello at ${new Date().toLocaleTimeString()}`,
+        read: 0,
+        created_at: Date.now(),
+      })
+      .when("settled")
+      .catch(saveFailed)
   }
 
   // Commands — one per DO, reached through that DO's transport. clearRoom takes
   // no args (zero-arg call); both return a count on `committed`, and reject when
   // that DO cannot be reached or says no.
   const run = async (command: () => Promise<string>): Promise<void> => {
-    setCommandFailed("")
+    setError("")
     try {
       console.log(await command())
     } catch (e) {
-      setCommandFailed(`The command failed: ${(e as Error).message}`)
+      setError(`The command failed: ${(e as Error).message}`)
     }
   }
   const clearRoom = (): Promise<void> => run(async () => `cleared ${(await rooms.call.clearRoom()).deleted} message(s)`)
@@ -182,7 +188,7 @@ function App(): JSX.Element {
 
       {room.isSyncError && <p role="alert">Live updates from the room have stopped. Reload the page.</p>}
       {mine.isSyncError && <p role="alert">Live updates from your inbox have stopped. Reload the page.</p>}
-      {commandFailed && <p role="alert">{commandFailed}</p>}
+      {error && <p role="alert">{error}</p>}
 
       <form
         onSubmit={(e) => {
