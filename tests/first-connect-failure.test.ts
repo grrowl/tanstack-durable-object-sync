@@ -1,4 +1,4 @@
-import { CollectionImpl, createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
+import { createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -7,25 +7,14 @@ import type { TestApi } from "./test-worker.ts"
 
 // WHY (ADR-0028): a collection whose first connect fails must say so. Its
 // `preload()` rejects with the cause instead of waiting forever on a server
-// that is not there. The adapter reports this through the sync controls, which
-// @tanstack/db renamed in 1.0 (`markError` became `fail`). Calling only the old
-// name does nothing on 1.0, and the collection stays `loading`.
+// that is not there. The adapter reports this through the `fail` sync control,
+// which ends the sync run.
 //
 // A failed collection must also be recoverable once the server is reachable,
-// through the call upstream gives an app for it: `reload()` from 1.0,
-// `cleanup()` then `preload()` before it.
-
-const hasReload = "reload" in CollectionImpl.prototype
+// through the call upstream gives an app for it: `reload()`.
 
 const room = (tag: string): string => `fcf-${tag}-${crypto.randomUUID()}`
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
-async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
-  const start = Date.now()
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs) throw new Error("waitFor timeout")
-    await sleep(5)
-  }
-}
 
 interface Dial {
   down: boolean
@@ -61,17 +50,10 @@ async function seededRoom(tag: string): Promise<string> {
 function within<T>(p: Promise<T>, ms = 1500): Promise<T> {
   return Promise.race([p, sleep(ms).then(() => Promise.reject(new Error(`still pending after ${ms} ms`)))])
 }
-/** Start a failed collection over, as upstream tells an app to. */
-async function restart(c: { preload: () => Promise<void>; cleanup: () => Promise<void> }): Promise<void> {
-  const reload = (c as { reload?: () => Promise<void> }).reload
-  if (reload) return reload.call(c)
-  await c.cleanup()
-  await c.preload()
-}
 
 describe("a failed first connect fails the collection's first load", () => {
   for (const syncMode of ["eager", "on-demand"] as const) {
-    it(`${syncMode}: preload() rejects with the cause, and a restart recovers once the server is reachable`, async () => {
+    it(`${syncMode}: preload() rejects with the cause, and a reload recovers once the server is reachable`, async () => {
       const r = await seededRoom(syncMode)
       const dial: Dial = { down: true }
       const t = transportFor(r, dial)
@@ -81,7 +63,7 @@ describe("a failed first connect fails the collection's first load", () => {
       expect(messages.status).toBe("error")
 
       dial.down = false
-      await within(restart(messages))
+      await within(messages.reload())
       expect(messages.status).toBe("ready")
       const hi = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "hi")))
       await within(hi.preload())
@@ -89,23 +71,4 @@ describe("a failed first connect fails the collection's first load", () => {
       t.close()
     })
   }
-
-  // Before 1.0 an eager collection also heals with no call from the app: its
-  // subscription keeps the transport retrying, and the snapshot that finally
-  // arrives marks the collection ready. From 1.0 a failed sync run is over
-  // (`markReady()` after `fail()` does nothing), so only the restart above
-  // recovers it.
-  it.runIf(!hasReload)("eager, before 1.0: the transport's own retry heals the collection", async () => {
-    const r = await seededRoom("heal")
-    const dial: Dial = { down: true }
-    const t = transportFor(r, dial)
-    const messages = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id }))
-    await expect(within(messages.preload())).rejects.toThrow("dial failed: server unreachable")
-
-    dial.down = false
-    await waitFor(() => messages.status === "ready")
-    await within(messages.preload())
-    expect(messages.get("seed")).toMatchObject({ id: "seed", body: "hi" })
-    t.close()
-  })
 })

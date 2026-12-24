@@ -1,10 +1,8 @@
-import * as db from "@tanstack/db"
 import { and, BTreeIndex, collectionOptions, createCollection, createLiveQueryCollection, DbClient, eq } from "@tanstack/db"
 import { env, runInDurableObject } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { SsrReadOnlyError, SsrSnapshotTransport, type SnapshotRead } from "../src/client/ssr-transport.ts"
-import { settled } from "./settled.ts"
 
 // WHY (ADR-0011 D2): server rendering must run the SAME collection adapter the
 // browser runs — one code path, swapped at the transport seam — with one
@@ -92,7 +90,7 @@ describe("SsrSnapshotTransport (server-side render path, ADR-0011 D2)", () => {
     await messages.preload()
 
     const tx = messages.insert({ id: "x", body: "nope" })
-    await expect(settled(tx)).rejects.toThrow(SsrReadOnlyError)
+    await expect(tx.when("settled")).rejects.toThrow(SsrReadOnlyError)
   })
 })
 
@@ -100,13 +98,9 @@ describe("SsrSnapshotTransport (server-side render path, ADR-0011 D2)", () => {
 // On-demand loads more than snapshots: a request an earlier watch covers is a
 // cursor-less `fetch` (ADR-0023 D2), and core asks for boundary ties, a full
 // source, or the rest of an underfilled window with a cursor, inside a first
-// load (0.9 and later) or when a window moves. The browser's DO answers each;
+// load or when a window moves. The browser's DO answers each;
 // the render must too, with the rows each request asks for. Each test below
 // makes the fetched rows visible, so a fetch that read nothing would fail it.
-//
-// 0.9.0 removed the subset-algebra helpers, so their presence marks 0.8.x,
-// whose loader sends no tie, full-source or first-load cursor requests.
-const db08 = "isWhereSubset" in db
 const lexical = { stringSort: "lexical" } as const
 
 async function exec(room: string, ...statements: Array<string>): Promise<void> {
@@ -200,9 +194,9 @@ describe("on-demand reads during SSR are answered", () => {
 
   it("a single ordered, limited query under the default sort loads the window the client picks", async () => {
     // The server orders text by bytes, the client by locale (ADR-0023
-    // amendment 2026-11-17). The bounded read returns Banana, Date, apple; 0.9
-    // and later then ask for the full source, a covered fetch, and correct
-    // the window to apple, Banana, cherry. 0.8.x keeps the bounded window.
+    // amendment 2026-11-17). The bounded read returns Banana, Date, apple; core
+    // then asks for the full source, a covered fetch, and corrects the window
+    // to apple, Banana, cherry.
     const room = `ssrt-top-${crypto.randomUUID()}`
     await seed(room, [
       ["apple", "keep"],
@@ -216,10 +210,10 @@ describe("on-demand reads during SSR are answered", () => {
     )
     await top.preload()
     expect(top.status).toBe("ready")
-    expect(ids(top)).toEqual(db08 ? ["apple", "Banana", "Date"] : ["apple", "Banana", "cherry"])
+    expect(ids(top)).toEqual(["apple", "Banana", "cherry"])
   })
 
-  it.runIf(!db08)("a boundary tie request loads the tied rows past the limit", async () => {
+  it("a boundary tie request loads the tied rows past the limit", async () => {
     const room = `ssrt-tie-${crypto.randomUUID()}`
     await seed(room, [
       ["a", "b1"],
@@ -237,7 +231,7 @@ describe("on-demand reads during SSR are answered", () => {
     expect(messages.get("c")).toMatchObject({ body: "b2" }) // only the tie request reads `c`
   })
 
-  it.runIf(!db08)("a cursor request inside a first load (an underfilled window) is answered", async () => {
+  it("a cursor request inside a first load (an underfilled window) is answered", async () => {
     // With an index and an order core can express as a cursor, core asks for
     // the rest of an underfilled window with a cursor on its first load. `d`
     // joins between the first read and the cursor's page read, so only that
@@ -262,7 +256,7 @@ describe("on-demand reads during SSR are answered", () => {
     expect(ids(top)).toEqual(["a", "b", "c", "d"])
   })
 
-  it.runIf(!db08)("a row moved past the boundary between the ties read and the page read is written once", async () => {
+  it("a row moved past the boundary between the ties read and the page read is written once", async () => {
     // A render reads the two halves of a cursor request at two positions. `z`
     // joins at the boundary value before the ties read and moves past it
     // before the page read, so both return it; the page must not insert it
@@ -293,16 +287,14 @@ describe("on-demand reads during SSR are answered", () => {
     const room = `ssrt-window-${crypto.randomUUID()}`
     const rows = Array.from({ length: 20 }, (_, i) => String(i + 1).padStart(2, "0"))
     await seed(room, rows.map((n) => [`m${n}`, n] as [string, string]))
-    const { transport, reads } = recorded(room)
+    const { transport } = recorded(room)
     const messages = createCollection(
       doCollectionOptions({ transport, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }),
     )
-    // As in on-demand-scenarios: 0.8.x grows a default-sort indexed window by a
-    // cursor request (load more); 0.9 and later grow a lexical one by covered
-    // tie and prefix fetches.
-    const sort = db08 ? ({ direction: "desc" } as const) : ({ direction: "desc", ...lexical } as const)
-    if (db08) messages.createIndex((m) => m.body, { indexType: BTreeIndex })
-    else messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: lexical } })
+    // As in on-demand-scenarios: a lexical window grows by covered tie and
+    // prefix fetches.
+    const sort = { direction: "desc", ...lexical } as const
+    messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: lexical } })
     const win = createLiveQueryCollection((q) => q.from({ m: messages }).orderBy(({ m }) => m.body, sort).limit(5))
     await win.preload()
     await (win as unknown as { utils: { setWindow: (w: { offset?: number; limit?: number }) => true | Promise<void> } }).utils.setWindow({
@@ -311,7 +303,6 @@ describe("on-demand reads during SSR are answered", () => {
     })
     expect(win.status).toBe("ready")
     expect(win.toArray.map((r) => r.body)).toEqual(rows.slice(10).reverse())
-    if (db08) expect(reads.some(isPage)).toBe(true) // load more went through a cursor request
   })
 
   it("two collections on one transport export one cursor: the MIN across both", async () => {

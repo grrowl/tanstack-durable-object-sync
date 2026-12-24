@@ -1,4 +1,3 @@
-import * as tanstackDb from "@tanstack/db"
 import { and, BTreeIndex, createLiveQueryCollection, DbClient, collectionOptions, eq } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
@@ -12,7 +11,7 @@ import type { ClientFrame } from "../src/wire/frames.ts"
 // CONVERGES to the DO's current truth without wedging, flashing empty, or
 // stranding a deleted row. Rows ride TanStack's DehydratedDbState; our cursor
 // rides the opaque syncMeta. These tests run the REAL upstream DbClient
-// (released ≥0.8.5 — PR #1564 as merged) on both sides: a server-side DbClient + snapshot
+// on both sides: a server-side DbClient + snapshot
 // transport renders and dehydrates; a client-side DbClient hydrates over a
 // WebSocket transport; writes land on the DO between the two. Convergence —
 // updates applied, deletes applied, no DuplicateKeySyncError, even with no
@@ -144,8 +143,7 @@ describe("SSR round trip: dehydrate on the worker, hydrate + converge in the bro
     // A hydrated collection is ready at once (stale-while-revalidate), so a
     // dial that fails is not a failed load: the transport retries, and the
     // catch-up converges the rows. Reporting it as one left the collection in
-    // error for good. The catch-up brings no snapshot to clear it before
-    // @tanstack/db 1.0, and from 1.0 `fail` ends the sync run (ADR-0028).
+    // error for good, because `fail` ends the sync run (ADR-0028 D2).
     const room = `rt-offline-${crypto.randomUUID()}`
     await sql(room, "INSERT INTO messages(id,body) VALUES('a','v1'),('b','doomed')")
     const state = await serverRender(room)
@@ -172,7 +170,7 @@ describe("SSR round trip: dehydrate on the worker, hydrate + converge in the bro
       preload: () => Promise<void>
       get: (k: string) => Msg | undefined
       status: string
-      health?: { hasErrors: boolean }
+      health: { hasErrors: boolean }
     }
     await col.preload()
     expect(col.get("a")).toMatchObject({ body: "v1" })
@@ -182,7 +180,7 @@ describe("SSR round trip: dehydrate on the worker, hydrate + converge in the bro
     down = false
     await waitFor(() => col.get("a")?.body === "v2" && col.get("b") === undefined)
     expect(col.status).toBe("ready")
-    expect(col.health?.hasErrors ?? false).toBe(false) // `health` exists from 1.0
+    expect(col.health.hasErrors).toBe(false)
     ws.close()
   })
 
@@ -397,9 +395,7 @@ describe("SSR round trip: dehydrate on the worker, hydrate + converge in the bro
     ws.close()
   })
 
-  // 0.8.x sends no cursor request inside a first load (0.9.0 removed the
-  // subset-algebra helpers, so their presence marks 0.8.x).
-  it.runIf(!("isWhereSubset" in tanstackDb))(
+  it(
     "on-demand with a cursor request read at two positions: what changed between them converges on hydration",
     async () => {
       // A render answers a cursor request with two reads, the boundary ties and

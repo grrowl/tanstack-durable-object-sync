@@ -105,7 +105,7 @@ export class MutationRejectedError extends Error {
  *  flight and was NOT revived by a later `connect()`. `connect()` never
  *  resolves having adopted no socket (issue #37): it re-dials when revived, or
  *  rejects with this typed, catchable error so a collection fails its ready
- *  gate loud (do-collection routes it to `markError`) instead of resolving a
+ *  gate loud (do-collection routes it to `fail`) instead of resolving a
  *  silently-empty collection or floating an unhandled rejection. The default
  *  `open()` also rejects with it when `close()` aborts an in-flight handshake
  *  (issue #38 / ADR-0020). */

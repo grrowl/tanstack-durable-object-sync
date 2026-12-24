@@ -1,14 +1,13 @@
-import { CollectionImpl, createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
+import { createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
-import { settled } from "./settled.ts"
 import type { TestApi } from "./test-worker.ts"
 
 // WHY (ADR-0028): a collection can be started over while it holds rows or is
-// still loading. @tanstack/db 1.0 added `collection.reload()` for it: a new
+// still loading. `collection.reload()` starts a new
 // sync run that KEEPS the rows the previous run wrote. Core never deletes a
 // kept row on its own, so a row the server deleted in between is the adapter's
 // to remove. An app reloads exactly when something looked wrong, typically
@@ -17,10 +16,6 @@ import type { TestApi } from "./test-worker.ts"
 // socket. Without a reload the transport's reconnect catch-up delivers it. A
 // reload replaces the subscriptions with fresh ones, which start from a
 // snapshot and are never told about it.
-
-// `reload()` does not exist before 1.0. There the same restart is `cleanup()`
-// then `preload()`, which drops every row first.
-const hasReload = "reload" in CollectionImpl.prototype
 
 const room = (tag: string): string => `reload-${tag}-${crypto.randomUUID()}`
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
@@ -89,10 +84,9 @@ async function disconnect(r: string, l: Link): Promise<void> {
   await dropSocket(r)
   await waitFor(() => l.attempts > dials)
 }
-const reload = (c: object): Promise<void> => (c as { reload: () => Promise<void> }).reload()
 const keysOf = (c: { keys: () => Iterable<unknown> }): Array<unknown> => [...c.keys()].sort()
 
-describe.runIf(hasReload)("collection.reload() (@tanstack/db 1.0)", () => {
+describe("collection.reload()", () => {
   for (const syncMode of ["eager", "on-demand"] as const) {
     it(`${syncMode}: a row deleted while disconnected is gone after a reload, and the rest stay live`, async () => {
       const r = room(syncMode)
@@ -112,7 +106,7 @@ describe.runIf(hasReload)("collection.reload() (@tanstack/db 1.0)", () => {
       await serverExec(r, "DELETE FROM messages WHERE id='b'")
       l.down = false
 
-      await reload(messages)
+      await messages.reload()
       await waitFor(() => !messages.has("b"))
       await waitFor(() => keysOf(hi).length === 2)
       expect(keysOf(messages)).toEqual(["a", "c"])
@@ -144,7 +138,7 @@ describe.runIf(hasReload)("collection.reload() (@tanstack/db 1.0)", () => {
     await messages.preload()
 
     l.hold = true
-    const write = settled(messages.insert({ id: "w", body: "w" })).catch(() => {}) // persisting: its receipt is held
+    const write = messages.insert({ id: "w", body: "w" }).when("settled").catch(() => {}) // persisting: its receipt is held
     const hi = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "hi")))
     void hi.preload().catch(() => {})
     await waitFor(() => t.appliedCursor !== "0") // the subset's snapshot arrived...
@@ -154,7 +148,7 @@ describe.runIf(hasReload)("collection.reload() (@tanstack/db 1.0)", () => {
     await serverExec(r, "DELETE FROM messages WHERE id='b'")
     l.down = false
 
-    await reload(messages)
+    await messages.reload()
     l.hold = false
     for (const f of l.held.splice(0)) f.deliver()
     await write
@@ -202,19 +196,12 @@ describe("restarting an on-demand collection", () => {
     }
     expect(String(uncaught[0])).toContain("the app's ready callback threw")
     expect(messages.status).toBe("ready")
-    expect((messages as { health?: { hasErrors: boolean } }).health?.hasErrors ?? false).toBe(false)
+    expect(messages.health.hasErrors).toBe(false)
     t.close()
   })
 })
 
 describe("restarting an eager collection while its first snapshot is arriving", () => {
-  /** Start a collection over: `reload()` from 1.0, `cleanup()` then `preload()` before it. */
-  async function restart(c: { preload: () => Promise<void>; cleanup: () => Promise<void> }): Promise<void> {
-    if (hasReload) return void reload(c).catch(() => {})
-    await c.cleanup()
-    void c.preload().catch(() => {})
-  }
-
   it("the old subscription's remaining frames are not taken for the new run's snapshot", async () => {
     // The replaced run has consumed part of its snapshot. If its remaining
     // frames reach the new run, their snap-end looks like the end of a whole
@@ -234,7 +221,7 @@ describe("restarting an eager collection while its first snapshot is arriving", 
     await waitFor(() => ends() === 1)
     l.held.shift()!.deliver() // the first run consumes one row of its snapshot
 
-    await restart(messages)
+    void messages.reload().catch(() => {})
     await waitFor(() => ends() === 2) // the new run's snapshot is on its way behind the old tail
 
     // The old tail arrives, then the socket drops before the new snapshot does.

@@ -294,7 +294,7 @@ describe("a sync-meta cursor reaches the server in its plain form (ADR-0012 amen
   })
 })
 
-describe("commit receipts (0.8.5 SyncAppliedReceipt)", () => {
+describe("commit receipts (SyncAppliedReceipt)", () => {
   /** Spy transport that CAPTURES subscribe handlers so a test can drive them. */
   function capturingTransport(calls: Array<string>, handlers: Map<string, import("../src/client/transport.ts").SubHandler>): Transport<Api> {
     const t = spyTransport(calls)
@@ -320,7 +320,7 @@ describe("commit receipts (0.8.5 SyncAppliedReceipt)", () => {
       ...controls,
       commit: () => Promise.reject(new Error("aborted application")),
       markReady: () => {},
-      markError: () => {},
+      fail: () => {},
     } as never) as { loadSubset: (o: unknown) => true | Promise<void> }
     await flush()
     const load = res.loadSubset({}) as Promise<void>
@@ -356,7 +356,7 @@ describe("commit receipts (0.8.5 SyncAppliedReceipt)", () => {
       collection: { get: () => undefined, _state: { syncedData: new Map() } },
       commit: () => receipt,
       markReady: () => {},
-      markError: () => {},
+      fail: () => {},
     } as never)
     await flush()
     const h = handlers.get([...handlers.keys()][0]!)!

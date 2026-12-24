@@ -18,7 +18,7 @@ export {
 export type { ReconnectDelayFn, SubHandler, Transport, TransportOptions, WebSocketLike } from "./transport.ts"
 export { doCollectionOptions, WriteOutsideSubError } from "./do-collection.ts"
 export type { CollectionName, DoApiCollectionOptions, DoSyncMeta, RowOf } from "./do-collection.ts"
-// SSR (@tanstack/db ≥0.8.0 DbClient dehydrate/hydrate; ADR-0011). Create one
+// SSR (@tanstack/db DbClient dehydrate/hydrate; ADR-0011). Create one
 // SsrSnapshotTransport PER REQUEST and pass `(req) => stub.readSyncSnapshot(req, request)`
 // — the same claims-bearing Request the WS upgrade gets (one auth gate, both paths).
 export { SsrReadOnlyError, SsrSnapshotTransport } from "./ssr-transport.ts"

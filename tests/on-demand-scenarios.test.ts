@@ -1,4 +1,3 @@
-import * as db from "@tanstack/db"
 import { BTreeIndex, createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
@@ -6,18 +5,11 @@ import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { TestApi } from "./test-worker.ts"
-import { settled } from "./settled.ts"
 
 // WHY: realistic on-demand sessions, end to end (live queries → loadSubset →
 // real WebSocketTransport → real DO), pinning ADR-0023 fixes that were only
 // pinned by fake transports or not at all (bug bash 2026-09-29, K8: C3, C5, C7,
-// C8). Each assertion names the bug it guards. Run at both ends of the
-// @tanstack/db matrix (ADR-0022): some regressions bite on one version only,
-// and the comments say which.
-
-// @tanstack/db 0.9.0 removed the subset-algebra helpers, so their presence
-// marks the 0.8.x floor. Used only where upstream itself differs.
-const db08 = "isWhereSubset" in db
+// C8). Each assertion names the bug it guards.
 
 const room = (tag: string): string => `ods-${tag}-${crypto.randomUUID()}`
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
@@ -163,9 +155,8 @@ describe("filtered lists on a flaky socket", () => {
     // bugbash C5: every open filter reloads the current server rows. The fix
     // (`truncateAll` on a bootstrapped sub's reset: one truncate, every watch
     // retired, a new generation) makes core's truncate replay reopen each demand
-    // with a fresh sub. Reverting it to a plain truncate fails this on the 0.8.x
-    // floor ONLY: 0.8 answers its load-then-release replay from the refcount (no
-    // new sub), while 0.9's release-then-reload replay rescues it.
+    // with a fresh sub. A plain truncate passes this too: core's replay releases
+    // each demand before it reloads it, which opens the fresh sub anyway.
     await waitFor(() => qa.size === 2 && qb.size === 3, 4000)
     await sleep(100)
     expect(ids(qa)).toEqual(["m00", "m06"])
@@ -184,8 +175,8 @@ describe("offset windows through a real live query", () => {
       await seed(r, Array.from({ length: 20 }, (_, i) => pad(i + 1)))
       const messages = onDemand(t)
       // Lexical: an order core can express to the source, so it asks for each
-      // window exactly (a locale sort is recovered by loading the whole source
-      // on 0.9, which would hide a shared snapshot).
+      // window exactly (a locale sort is recovered by loading the whole
+      // source, which would hide a shared snapshot).
       const asc = { direction: "asc", stringSort: "lexical" } as const
       const desc = { direction: "desc", stringSort: "lexical" } as const
       if (indexed) messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: { stringSort: "lexical" } } })
@@ -208,10 +199,7 @@ describe("offset windows through a real live query", () => {
       expect(bodies(page1)).toEqual(["01", "02", "03"])
       expect(bodies(page2)).toEqual(["06", "07", "08"])
       expect(bodies(last2)).toEqual(["15", "14", "13"])
-      // An offset jump: 0.9 fills it. 0.8.x does not (upstream: no request for
-      // an unindexed window; one cursor request {limit: 3, offset: 8} for an
-      // indexed one, which any exact adapter answers with 09..11), so skip there.
-      if (db08) return t.close()
+      // An offset jump is filled too.
       const p = (page2 as unknown as Windowed).utils.setWindow({ offset: 10, limit: 3 })
       if (p !== true) await p
       await waitFor(() => bodies(page2).join() === "11,12,13")
@@ -230,17 +218,15 @@ describe("a paged list: left mid-scroll, then back with a colliding create", () 
     const t = transportFor(r, { pages, paged, gate })
     await seed(r, Array.from({ length: 20 }, (_, i) => pad(i + 1))) // m00 "01" .. m19 "20"
     const messages = onDemand(t)
-    // Growing this window pages from the DO: on 0.8.6 a default-sort indexed
-    // window grows by CURSOR request (loadMore); on 0.9.2 a lexical one by
-    // covered tie + prefix fetches (a default locale sort is loaded whole at
-    // mount there, so nothing would page). Both install through installPage.
-    const sort = db08 ? ({ direction: "desc" } as const) : ({ direction: "desc", stringSort: "lexical" } as const)
-    if (db08) messages.createIndex((m) => m.body, { indexType: BTreeIndex })
-    else messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: { stringSort: "lexical" } } })
+    // Growing this window pages from the DO by covered tie + prefix fetches. The
+    // sort is lexical: a default locale sort is loaded whole at mount, so
+    // nothing would page.
+    const sort = { direction: "desc", stringSort: "lexical" } as const
+    messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: { stringSort: "lexical" } } })
     const mount = async () => {
       const win = createLiveQueryCollection((q) => q.from({ m: messages }).orderBy(({ m }) => m.body, sort).limit(5))
       await win.preload()
-      await waitFor(() => win.size === 5 && !messages.isLoadingSubset) // incl. 0.9's boundary-tie fetch
+      await waitFor(() => win.size === 5 && !messages.isLoadingSubset) // incl. core's boundary-tie fetch
       return win
     }
     const grow = (win: unknown, limit: number) => Promise.resolve((win as Windowed).utils.setWindow({ offset: 0, limit }))
@@ -258,32 +244,30 @@ describe("a paged list: left mid-scroll, then back with a colliding create", () 
     await Promise.all(pages.splice(0))
     await sleep(50)
     // bugbash C8 (late-page half): nothing holds these rows, so none install.
-    // The guard differs by version: 0.8.6's in-flight request is a cursor page
-    // (loadMore's `o.signal?.aborted`), 0.9.2's are covered fetches
-    // (fetchCovered's `acq.released`); reverting either fails its version.
+    // The in-flight requests are covered fetches: the guard is fetchCovered's
+    // `acq.released`.
     expect([...messages.keys()]).toEqual([])
 
     // C8 overlay: back on the list, the user posts a new item as m10 (it tops
     // the list; the id already exists on the DO, so the insert will be
     // rejected; `rejected` is held), then scrolls: the page carrying the
-    // server's m10 lands under the overlay. (A draft sorting BELOW the loaded
-    // rows would not do: 0.8.6 pages its index cursor from the optimistic row.)
+    // server's m10 lands under the overlay.
     const win2 = await mount()
     expect(messages.get("m10")).toBeUndefined() // "11": below the window, not loaded
     gate.only = ["rejected"]
     gate.hold = true
     const tx = messages.insert({ id: "m10", body: "99-draft" })
-    settled(tx).catch(() => {})
+    tx.when("settled").catch(() => {})
     paged.clear() // win1's late page carried m10 too
     void grow(win2, 11).catch(() => {}) // six visible (draft + 20..16), so the page reaches "11"
     await waitFor(() => paged.has("m10"))
     await sleep(20) // installPage ran (it continues the same fetch resolution)
-    // Hold later pages: on 0.9 the rollback (a source change) starts core's
+    // Hold later pages: the rollback (a source change) starts core's
     // full-source recovery fetch, which would re-deliver m10 and mask a
     // regression here with one extra round trip.
     gate.only = ["page"]
     for (const deliver of gate.queue.splice(0)) deliver() // rejected: the overlay rolls back
-    await expect(settled(tx)).rejects.toThrow()
+    await expect(tx.when("settled")).rejects.toThrow()
     // bugbash C8 (overlay half): installPage writes insert-if-absent against
     // SYNCED state (`syncedHas`). Pre-fix it checked `collection.get`, which
     // sees the optimistic row, so the server row was skipped and was gone once
@@ -291,12 +275,8 @@ describe("a paged list: left mid-scroll, then back with a colliding create", () 
     await waitFor(() => (messages.get("m10") as { body?: string } | undefined)?.body === "11")
     gate.hold = false
     for (const deliver of gate.queue.splice(0)) deliver()
-    // The window shows the server's m10 in place of the draft. Upstream-only
-    // gate: 0.8.6 live queries miss a sync commit that lands with an optimistic
-    // insert's rollback of the same key (reproduced without this adapter; its
-    // collection is right, the query keeps the draft), so check 0.9 only.
-    // Filling the 11th slot the rollback vacated is core's business too.
-    if (db08) return t.close()
+    // The window shows the server's m10 in place of the draft.
+    // Filling the 11th slot the rollback vacated is core's business.
     await waitFor(() => bodies(win2).slice(0, 10).join() === "20,19,18,17,16,15,14,13,12,11")
     t.close()
   })

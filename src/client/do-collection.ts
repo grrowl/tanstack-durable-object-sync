@@ -14,9 +14,9 @@
 //     load; a request an existing server subscription already keeps live is a
 //     one-shot fetch; any other opens its own subscription. A released
 //     subscription takes the rows only it held with it. Ordering/limit are
-//     applied client-side by IVM over the loaded rows. Writes that land outside
-//     every loaded subset are confirmed and their optimistic overlay retired by
-//     a post-mutation empty sync commit (ADR-0002 C2, verified).
+//     applied client-side by IVM over the loaded rows. A write that lands outside
+//     every loaded subset is confirmed with no delta, and core drops its
+//     optimistic row when the mutation settles.
 
 import {
   compileSingleRowExpression,
@@ -60,21 +60,18 @@ interface PendingMutationLike {
 }
 
 /** `true` = applied synchronously; a Promise settles when the rows are visible
- *  (@tanstack/db 0.8.5's SyncAppliedReceipt — loadSubset must await it). */
+ *  (@tanstack/db's SyncAppliedReceipt — loadSubset must await it). */
 type CommitReceipt = true | Promise<void>
 
 interface SyncParams {
   collection: { get: (key: string) => unknown }
-  begin: (options?: { immediate?: boolean }) => void
+  begin: () => void
   write: (message: { type: RowOp; value?: unknown; key?: string }) => void
   commit: (signal?: AbortSignal) => CommitReceipt
   markReady: () => void
   /** Fails the collection's first load with the cause, so `preload()` rejects
-   *  instead of waiting forever: `fail` from @tanstack/db 1.0, `markError`
-   *  (0.8.2) before it (ADR-0028). Both optional only for bare test harnesses —
-   *  real @tanstack/db provides exactly one. */
-  fail?: (error: unknown) => void
-  markError?: (error?: unknown) => void
+   *  instead of waiting forever (ADR-0028 D2). It ends the sync run. */
+  fail: (error: unknown) => void
   truncate: () => void
 }
 
@@ -119,9 +116,8 @@ interface LoadSubsetOptions {
 
 /** True when the server can sort by every term of `orderBy`: each term orders by
  *  a column ref in the one shape the server reads (`columnRefProblem`, ADR-0013
- *  amendment 2026-11-17). @tanstack/db 0.8 pushes an `orderBy` through a subquery
- *  or a join to the source with refs such as `["sub", "body"]`, and every version
- *  sends a nested field as a longer path. The server refuses those. */
+ *  amendment 2026-11-17). @tanstack/db sends a nested field as a longer path,
+ *  which the server refuses. */
 function serverCanSort(orderBy: unknown): boolean {
   return (
     Array.isArray(orderBy) &&
@@ -214,9 +210,6 @@ export function doCollectionOptions(opts: {
   const syncMode = opts.syncMode ?? "eager"
   const matches = compilePredicate(where)
 
-  // Set by sync(); used by mutationFn to retire no-subset-match optimistic rows.
-  let emptyCommit: (() => void) | null = null
-
   // SSR hydration's resume point (ADR-0011 D3). Set by importSyncMeta — which
   // upstream calls AFTER applying the dehydrated rows as synced upserts, and
   // possibly BEFORE sync() ever runs (lazy collections). Consumed exactly once
@@ -236,9 +229,8 @@ export function doCollectionOptions(opts: {
   let pendingReceipts = 0
   let settledCursor = "0"
 
-  // Set by the first sync run: a later run replaces one. @tanstack/db 1.0's
-  // `reload()` starts such a run and keeps the rows of the run it replaces
-  // (ADR-0028). Before 1.0 a restart goes through cleanup, which drops them.
+  // Set by the first sync run: a later run replaces one. `reload()` starts such
+  // a run and keeps the rows of the run it replaces (ADR-0028 D3).
   let hasRun = false
 
   const sync = (params: SyncParams): SyncConfigResult => {
@@ -246,19 +238,17 @@ export function doCollectionOptions(opts: {
     const restarted = hasRun
     hasRun = true
     // The first load fails loud: `preload()` rejects with the cause instead of
-    // waiting forever (`fail` from @tanstack/db 1.0, `markError` before it,
-    // ADR-0028). Once this run has been ready there is no load left to fail:
-    // the collection is usable and the transport retries by itself. Reporting
-    // a failure then would only strand it. From 1.0 `fail` ends the sync run,
-    // and before 1.0 `markError` waits for a snapshot that a catch-up never
-    // brings.
+    // waiting forever (ADR-0028 D2). Once this run has been ready there is no
+    // load left to fail: the collection is usable and the transport retries by
+    // itself. `fail` ends the sync run, so reporting a failure then would only
+    // strand it.
     let ready = false
     const markReady = (): void => {
       ready = true
       params.markReady()
     }
     const failLoad = (e: unknown): void => {
-      if (!ready) (params.fail ?? params.markError)?.(e)
+      if (!ready) params.fail(e)
     }
     const consumeHydratedCursor = (): string | null => {
       const hc = hydratedCursor
@@ -305,14 +295,14 @@ export function doCollectionOptions(opts: {
       return receipt
     }
     /** Commit the open transaction; the receipt settles when rows are visible
-     *  (`true` = already are). The 0.8.5 loadSubset contract chains on it. */
+     *  (`true` = already are). The loadSubset contract chains on it. */
     const flush = (): CommitReceipt => {
       if (!open) return true
       open = false
       return track(commit())
     }
     /** Run `onApplied` once `receipt` says the rows are visible; a REJECTED
-     *  receipt (the application was aborted, 0.8.5) is a failure, not
+     *  receipt (the application was aborted) is a failure, not
      *  success — it must not resolve a subset load or readiness (codex
      *  review). Thenable-sniffed — anything non-promise (incl. `true`, and
      *  bare harness mocks returning void) means "already applied". */
@@ -320,11 +310,6 @@ export function doCollectionOptions(opts: {
       const r = receipt as { then?: (a: () => void, b: (e: unknown) => void) => unknown }
       if (r != null && typeof r.then === "function") void r.then(onApplied, onFail)
       else onApplied()
-    }
-    emptyCommit = (): void => {
-      flush()
-      begin()
-      track(commit()) // a standalone empty boundary; runs the direct-upsert clear path
     }
     const writeDelta = (op: RowOp, key: string, cols: Record<string, unknown> | undefined): void => {
       ensureBegin()
@@ -343,8 +328,7 @@ export function doCollectionOptions(opts: {
       opts?: { reconcileSnapshots?: boolean; onFail?: (e: unknown) => void },
     ): SubHandler => {
       // Where a rejected receipt lands: a subset load rejects ITS promise; the
-      // collection-level default fails readiness loud (before @tanstack/db 1.0
-      // a later markReady — any successful snapshot — recovers, error → ready).
+      // collection-level default fails readiness loud.
       const onFail = opts?.onFail ?? failLoad
       // `reconcileSnapshots` (armed for every EAGER sub, never for on-demand
       // subset subs — a subset snapshot must not delete other subsets' rows):
@@ -460,8 +444,8 @@ export function doCollectionOptions(opts: {
         fail: (e: unknown) => void
       }
       // Bumped by every truncate: acquisitions and watches from before it no
-      // longer share or cover, so upstream's truncate replay (load-then-release
-      // on 0.8, release-then-reload on 0.9) really reloads every demand.
+      // longer share or cover, so upstream's truncate replay really reloads
+      // every demand.
       let gen = 0
       let alive = true // false after cleanup: late async work installs nothing
       const watches = new Set<Watch>()
@@ -471,7 +455,7 @@ export function doCollectionOptions(opts: {
       const holders = new Map<string, Set<Watch>>()
       const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null, o.limit ?? null])
 
-      /** Release must never throw (0.9 UnloadSubsetFn). A send that throws means
+      /** Release must never throw (UnloadSubsetFn). A send that throws means
        *  the socket is closing; the DO drops every sub of a closed socket
        *  (webSocketClose), so there is nothing to retry. */
       const unsubscribeQuietly = (subId: string): void => {
@@ -532,11 +516,11 @@ export function doCollectionOptions(opts: {
         truncate()
         const receipt = track(commit())
         // A retired watch's snapshot will never arrive: settle every load still
-        // waiting on one, or it would stay pending forever (0.8 keeps it in
-        // isLoadingSubset). Resolve, not reject — core would report a rejected
-        // load as the query's error, and its truncate replay reloads them all —
-        // but only once the truncate is applied (core's replay barrier exists
-        // from then on); a truncate that fails fails them.
+        // waiting on one, or it would stay pending forever. Resolve, not reject —
+        // core would report a rejected load as the query's error, and its
+        // truncate replay reloads them all — but only once the truncate is
+        // applied (core's replay barrier exists from then on); a truncate that
+        // fails fails them.
         afterApplied(
           receipt,
           () => orphans.forEach((a) => a.settle()),
@@ -639,20 +623,11 @@ export function doCollectionOptions(opts: {
             },
             onUptodate: (ownTerminal) => {
               flush()
-              if (ownTerminal) {
-                done()
-                // Also heals an earlier failed gate (error → ready, 0.8.2):
-                // the readyGate rejected, the policy-driven reconnect
-                // resubscribed this catch-up, and its terminal is the first
-                // proof the collection is usable again (codex review —
-                // idempotent when the gate already marked ready).
-                markReady()
-              }
+              if (ownTerminal) done()
             },
             onReset: () => {
               truncateAll()
               done() // before the trailing resnapshot frames arrive
-              markReady() // same healing as the terminal path
             },
           },
           undefined,
@@ -663,7 +638,7 @@ export function doCollectionOptions(opts: {
       } else {
         // No resume point: once connected, drop the rows, honestly. They were
         // hydrated with no cursor, or this run replaces another whose rows
-        // core kept (a 1.0 `reload()`, ADR-0028). No watch of this run holds
+        // core kept (a `reload()`, ADR-0028 D3). No watch of this run holds
         // them, so nothing would remove one the server has since deleted.
         // The truncate does not look for rows first: a commit of the replaced
         // run can still be queued behind a persisting write, and lands later.
@@ -674,8 +649,8 @@ export function doCollectionOptions(opts: {
       // A failed gate fails the first load loud (preload() rejects with the
       // cause) instead of hanging. Without a hydration catch-up nothing
       // retries it: the transport reconnects only for live subscriptions, and
-      // this run has none yet. The app starts a new run: `reload()` on
-      // @tanstack/db 1.0, `cleanup()` then `preload()` before it (ADR-0028).
+      // this run has none yet. The app starts a new run with `reload()`
+      // (ADR-0028 D2).
       //
       // Only the gate itself can fail the load. What runs once it is open is
       // not under failLoad: applying the truncate makes the collection ready
@@ -735,9 +710,8 @@ export function doCollectionOptions(opts: {
               // (unsupported predicate, sub cap, unknown collection): a sub that
               // never bootstrapped never resubscribes with `since`, so no
               // below-floor reset reaches it. It holds no rows. Settle its load
-              // as before and touch nothing else — a truncate here looped on 0.9
-              // (truncate → replay → the same refusal) and wiped every other
-              // subset on 0.8.
+              // and touch nothing else — a truncate here would loop (truncate →
+              // replay → the same refusal).
               watches.delete(w)
               w.accept(false)
               unsubscribeQuietly(w.subId)
@@ -804,10 +778,10 @@ export function doCollectionOptions(opts: {
           ...(exact ? { cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit } : {}),
         })
         // A request cancelled, a truncate (new generation), or a session cleaned
-        // up meanwhile: install nothing (0.9 cooperative cancellation; a page
+        // up meanwhile: install nothing (cooperative cancellation; a page
         // read before a truncate would come back as an unheld ghost).
         if (!alive || o.signal?.aborted || g !== gen) return
-        // 0.8.5 contract: a subset load settles only once its rows are visible.
+        // A subset load settles only once its rows are visible.
         await installPage(page, cover)
       }
 
@@ -883,26 +857,21 @@ export function doCollectionOptions(opts: {
         const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, gen, settle: () => resolve(), fail: reject }
         acquisitions.set(key, acq)
         acquisitionOf.set(core, acq)
-        // A completed load also (re)marks ready — the recovery path out of a
-        // failed ready-gate's error state (idempotent otherwise). A send failure
-        // or rejected receipt rejects THIS load (0.8.4 surfaces it
-        // per-subscription as loadSubset:error), not the whole collection.
-        const loaded = (): void => {
-          resolve()
-          markReady()
-        }
+        // A send failure or rejected receipt rejects THIS load (core surfaces it
+        // per subscription as loadSubset:error), not the whole collection.
+        //
         // A pending watch covers too: a compatible request mounted in the same
         // tick waits for it rather than opening a second subscription.
         const cover = findCover(o.where, true)
         if (cover) {
           cover.pins++
           acq.watch = cover
-          fetchCovered(acq, o, cover).then(loaded, reject)
+          fetchCovered(acq, o, cover).then(resolve, reject)
         } else {
           // Forward orderBy/limit so the snapshot is this request's bounded
           // window (recent N), not the whole where-subset. The watch's
           // predicate is still `where`, so entering rows are delivered.
-          acq.watch = openWatch(o, loaded, reject, () => {
+          acq.watch = openWatch(o, resolve, reject, () => {
             // Refused: a later identical request tries again.
             if (acquisitions.get(key) === acq) acquisitions.delete(key)
           })
@@ -914,8 +883,8 @@ export function doCollectionOptions(opts: {
         // Symmetric with loadSubset: a cursor load was a one-shot fetch that
         // never took a refcount, so its unload must not release one either.
         if (o.cursor) return
-        // Idempotent (0.9 UnloadSubsetFn): core releases each acquisition once,
-        // with the options object it loaded (0.8.x and 0.9.x alike). A repeat
+        // Idempotent (UnloadSubsetFn): core releases each acquisition once,
+        // with the options object it loaded. A repeat
         // release, or an object that was never loaded, is a no-op — releasing by
         // an equal object's request key could release another owner's load.
         const acq = acquisitionOf.get(o)
@@ -981,10 +950,8 @@ export function doCollectionOptions(opts: {
         markReady()
       } else {
         // A first-connect failure fails the first load loud (preload()
-        // rejects). The policy-driven reconnect keeps retrying. Before
-        // @tanstack/db 1.0 the eventual snapshot's markReady recovers the
-        // collection (error → ready, 0.8.2); from 1.0 a failed run stays
-        // failed and the app calls `reload()` (ADR-0028).
+        // rejects). The run stays failed, and the app calls `reload()`
+        // (ADR-0028 D2).
         void transport.subscribe(eagerSubId, table, handler, where).catch(failLoad)
       }
     }
@@ -1017,19 +984,10 @@ export function doCollectionOptions(opts: {
       }
     })
     await transport.sendMut({ t: "mut", txId: params.transaction.id, collection: table, ops })
-
-    // On-demand: a confirmed write may land outside every loaded subset, so no
-    // delta clears its direct optimistic upsert. A post-mutation empty sync
-    // commit (after the tx completes) retires it; for an in-view write it is a
-    // no-op (the synced row keeps it). See ADR-0002 C2.
-    if (syncMode === "on-demand" && emptyCommit) {
-      const run = emptyCommit
-      setTimeout(() => run(), 0)
-    }
   }
 
   // SSR syncMeta hooks (ADR-0011 D3) — called by TanStack's DbClient
-  // dehydrate/hydrate (@tanstack/db ≥0.8.0, PR #1564 as merged). The eager
+  // dehydrate/hydrate. The eager
   // `where` fingerprint is the codec envelope — stable for the same
   // constructor code; a cross-deploy false mismatch merely downgrades to the
   // (always-sound) snapshot-reconcile path.
@@ -1121,7 +1079,7 @@ export function doCollectionOptions(opts: {
     onUpdate: mutationFn,
     onDelete: mutationFn,
   }
-  // Descriptor opt-in (@tanstack/db ≥0.8.0): a `collectionOptions("id", …)`
+  // Descriptor opt-in: a `collectionOptions("id", …)`
   // descriptor over this config materializes per DbClient through this
   // factory, giving each client FRESH adapter state (hydratedCursor, subIds).
   // The transport is deliberately not recreated — it is the caller's; SSR

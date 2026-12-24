@@ -146,8 +146,8 @@ interface Compiled {
  *  stored values of that kind. Allowing `typeof … 'null'` keeps a NULL column
  *  NULL (unknown), as the evaluator does, so `not` leaves it out too.
  *
- *  The evaluator compares a Date by its time value (`normalizeValue`, 0.8.6 to
- *  1.0), so a Date travels as that number. A value that can equal nothing a
+ *  The evaluator compares a Date by its time value (`normalizeValue`),
+ *  so a Date travels as that number. A value that can equal nothing a
  *  stored row holds is dropped: null and undefined never match, SQLite stores
  *  NaN (and so an invalid Date) as NULL, a row holds no boolean, bigint, object
  *  or array, and its BLOBs hydrate as ArrayBuffer, which the evaluator never
@@ -339,8 +339,7 @@ function compileOrderBy(orderBy: unknown, pk: string, names: Set<string>): strin
     return `${col} ${desc ? "DESC" : "ASC"} NULLS ${nullsLast ? "LAST" : "FIRST"}`
   })
   // Final tie-break by pk, ascending whatever the order direction: @tanstack/db
-  // breaks value ties by row key ascending (db-ivm `createKeyedComparator`, same in
-  // db-ivm 0.1.19 and 0.1.22), comparing strings with `<`. Forced to BINARY: the pk
+  // breaks value ties by row key ascending (db-ivm `compareKeys`), comparing strings with `<`. Forced to BINARY: the pk
   // may declare another collation (NOCASE), which would order `a` before `B`. Without it a LIMIT over
   // tied rows picks by scan order and the window differs from the client's own.
   terms.push(`"${pk}" COLLATE BINARY ASC`)

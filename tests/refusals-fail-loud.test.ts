@@ -173,7 +173,7 @@ async function outcome(p: Promise<unknown>, ms = 1500): Promise<string> {
 }
 
 // `status` is set for eager collections: a refused eager sub should fail the
-// collection's readiness (markError), the route an eager receipt failure takes.
+// collection's readiness (`fail`), the route an eager receipt failure takes.
 type AppCase = { name: string; run: () => Promise<{ o: string; status?: string }> }
 
 async function withTransport<T>(path: "sync" | "limits", fn: (t: WebSocketTransport<TestApi>) => Promise<T>): Promise<T> {

@@ -58,7 +58,7 @@
     "@msgpack/msgpack": "^3.0.0"
   },
   "peerDependencies": {
-    "@tanstack/db": ">=0.8.6 || >=1.0.0-rc.1"
+    "@tanstack/db": ">=1.0.0-rc.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.18.7",

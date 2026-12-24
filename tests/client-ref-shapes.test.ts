@@ -1,4 +1,3 @@
-import * as db from "@tanstack/db"
 import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, localOnlyCollectionOptions, not, or } from "@tanstack/db"
 import dbPackage from "@tanstack/db/package.json"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
@@ -12,18 +11,16 @@ import type { TestApi } from "./test-worker.ts"
 
 // WHY (ADR-0013 and ADR-0023 amendments 2026-11-17): the server reads a column
 // ref only in the one shape `{ type: "ref", path: [name] }`, because any other
-// shape is read differently by @tanstack/db's evaluator. Which shapes the
-// library's client sends depends on the @tanstack/db version: 0.8.6 pushes an
-// `orderBy` and `limit` through a subquery or a join to the source collection,
-// with refs such as `["sub", "body"]` or `["f", "name"]` that the server cannot
-// sort by. So the on-demand adapter sends such a request without its `orderBy`
-// and `limit` (the client sorts and cuts the rows it holds). A `where` that holds
-// such a ref (a nested field, or core's tie request for an order on one) is sent
-// as the tightest `where` the server can read that contains it (the client
-// filters the rows it holds).
+// shape is read differently by @tanstack/db's evaluator. The library's client
+// sends a nested field as a longer path, which the server cannot sort by. So the
+// on-demand adapter sends such a request without its `orderBy` and `limit` (the
+// client sorts and cuts the rows it holds). A `where` that holds such a ref (a
+// nested field, or core's tie request for an order on one) is sent as the
+// tightest `where` the server can read that contains it (the client filters the
+// rows it holds).
 //
 // Each shape below runs through the real adapter and Durable Object, and checks:
-// 1. the refs core asks the adapter for, per version line, as written down here.
+// 1. the refs core asks the adapter for, as written down here.
 //    A later @tanstack/db that sends another shape fails this first; the weekly
 //    job runs the suite against the newest release;
 // 2. that no ref the adapter puts on the wire is one the server refuses;
@@ -32,11 +29,7 @@ import type { TestApi } from "./test-worker.ts"
 // and each shape is also rendered as a server render does, through
 // `SsrSnapshotTransport` reading `readSyncSnapshot`, where a refused read throws.
 
-const line = ((): string => {
-  const [major, minor] = (dbPackage as { version: string }).version.split(".")
-  return `${major}.${minor}`
-})()
-const db08 = "isWhereSubset" in db
+const version = (dbPackage as { version: string }).version
 const codec = createFrameCodec()
 
 type Msg = { id: string; body: string }
@@ -55,7 +48,7 @@ const FILES: Array<File> = MESSAGES.map((m, i) => ({ id: m.id, name: "zyxwvu"[i]
 
 type Build = (m: any, f: any) => (q: any) => any
 /** `index`: a range index on `messages`, so growing the window loads more with a
- *  cursor (0.8 re-requests a window only through one). */
+ *  cursor. */
 const SHAPES: Record<string, { build: Build; windowed: boolean; index?: (m: any) => unknown }> = {
   "orderBy with a limit": { windowed: true, build: (m) => (q) => q.from({ m }).orderBy(({ m }: any) => m.body).limit(2) },
   "where, orderBy desc, limit": {
@@ -66,25 +59,22 @@ const SHAPES: Record<string, { build: Build; windowed: boolean; index?: (m: any)
     windowed: true,
     build: (m, f) => (q) => q.from({ m }).join({ f }, ({ m, f }: any) => eq(m.id, f.id)).orderBy(({ m }: any) => m.body).limit(2),
   },
-  // 0.8.6 sends `orderBy ["sub", "body"]` with the limit to `messages`.
   "subquery with a select of the same name, orderBy outside": {
     windowed: true,
     build: (m) => (q) =>
       q.from({ sub: q.from({ m }).select(({ m }: any) => ({ id: m.id, body: m.body })) }).orderBy(({ sub }: any) => sub.body).limit(2),
   },
-  // 0.8.6 sends `orderBy ["sub", "title"]` with the limit to `messages`.
   "subquery with a renaming select, orderBy outside": {
     windowed: true,
     build: (m) => (q) =>
       q.from({ sub: q.from({ m }).select(({ m }: any) => ({ id: m.id, title: m.body })) }).orderBy(({ sub }: any) => sub.title).limit(2),
   },
-  // 0.8.6 sends `orderBy [["body"], ["f", "name"]]` with the limit to `messages`.
   "join, two orderBy clauses on different aliases": {
     windowed: true,
     build: (m, f) => (q) =>
       q.from({ m }).join({ f }, ({ m, f }: any) => eq(m.id, f.id)).orderBy(({ m }: any) => m.body).orderBy(({ f }: any) => f.name).limit(2),
   },
-  // Every version sends `orderBy ["body", "length"]` with the limit.
+  // Core sends `orderBy ["body", "length"]` with the limit.
   "a nested field": { windowed: true, build: (m) => (q) => q.from({ m }).orderBy(({ m }: any) => m.body.length).limit(2) },
   "orderBy with a limit, indexed": {
     windowed: true,
@@ -126,14 +116,13 @@ const SHAPES: Record<string, { build: Build; windowed: boolean; index?: (m: any)
   findOne: { windowed: false, build: (m) => (q) => q.from({ m }).where(({ m }: any) => eq(m.id, "m2")).findOne() },
 }
 
-// What core asks the adapter for, per shape and version line: each ref as
-// `collection field path`, with `+key` for any key beside `type` and `path`. A
-// line not listed here (a later release) is held to the newest one.
-const SINCE_09: Record<string, Array<string>> = {
+// What core asks the adapter for, per shape: each ref as `collection field path`,
+// with `+key` for any key beside `type` and `path`.
+const SENT: Record<string, Array<string>> = {
   "orderBy with a limit": ["messages orderBy body"],
   "where, orderBy desc, limit": ["messages orderBy body", "messages where body"],
   "join, orderBy on the from side": ["files where id", "messages orderBy body"],
-  // 0.9 and later load the whole source for these, with no orderBy.
+  // Core loads the whole source for these, with no orderBy.
   "subquery with a select of the same name, orderBy outside": [],
   "subquery with a renaming select, orderBy outside": [],
   "join, two orderBy clauses on different aliases": ["files where id"],
@@ -149,29 +138,6 @@ const SINCE_09: Record<string, Array<string>> = {
   "where, not of a nested field, ordered": ["messages orderBy body", "messages where body.length"],
   "where, a column and not(or(column, nested field))": ["messages where body", "messages where body.length"],
   findOne: ["messages where id"],
-}
-
-const SENT: Record<string, Record<string, Array<string>>> = {
-  "0.8": {
-    "orderBy with a limit": ["messages orderBy body"],
-    "where, orderBy desc, limit": ["messages orderBy body", "messages where body"],
-    "join, orderBy on the from side": ["files where id", "messages orderBy body"],
-    "subquery with a select of the same name, orderBy outside": ["messages orderBy sub.body"],
-    "subquery with a renaming select, orderBy outside": ["messages orderBy sub.title"],
-    "join, two orderBy clauses on different aliases": ["files where id", "messages orderBy body", "messages orderBy f.name"],
-    "a nested field": ["messages orderBy body.length"],
-    "orderBy with a limit, indexed": ["messages cursor body", "messages orderBy body"],
-    "subquery with a select of the same name, indexed": ["messages orderBy sub.body"],
-    "a nested field, indexed": ["messages orderBy body.length"],
-    "where on a nested field": ["messages where body.length"],
-    "where, and of a column and a nested field, ordered": ["messages orderBy body", "messages where body", "messages where body.length"],
-    "where, or of a column and a nested field": ["messages where body", "messages where body.length"],
-    "where, not of a nested field, ordered": ["messages orderBy body", "messages where body.length"],
-    "where, a column and not(or(column, nested field))": ["messages where body", "messages where body.length"],
-    findOne: ["messages where id"],
-  },
-  "0.9": SINCE_09,
-  "1.0": SINCE_09,
 }
 
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
@@ -279,7 +245,7 @@ async function setWindow(lq: unknown, limit: number): Promise<void> {
   if (r !== true) await r
 }
 
-describe(`the shapes the library's client sends (@tanstack/db ${line})`, () => {
+describe(`the shapes the library's client sends (@tanstack/db ${version})`, () => {
   for (const [name, { build, windowed, index }] of Object.entries(SHAPES)) {
     it(name, async () => {
       const r = `refshape-${crypto.randomUUID()}`
@@ -293,8 +259,7 @@ describe(`the shapes the library's client sends (@tanstack/db ${line})`, () => {
       await waitFor(() => lq.status === "ready" && rowsOf(lq) === rowsOf(local)).catch(() => {})
       expect(lq.status).toBe("ready")
       expect(rowsOf(lq)).toBe(rowsOf(local))
-      if (windowed && (index || !db08)) {
-        // 0.8.x re-requests a window only through an index (on-demand-contracts.test.ts).
+      if (windowed) {
         await setWindow(local, 4)
         await setWindow(lq, 4)
         await waitFor(() => rowsOf(lq) === rowsOf(local)).catch(() => {})
@@ -304,17 +269,16 @@ describe(`the shapes the library's client sends (@tanstack/db ${line})`, () => {
       for (const f of wire) {
         if (f.t === "sub" || f.t === "fetch") expect(refusedRefs(f), `${f.t} on the wire`).toEqual([])
       }
-      const expected = SENT[line] ?? SENT["1.0"]!
-      expect([...new Set(asked)].sort(), `refs @tanstack/db ${line} asks for`).toEqual(expected[name] ?? [])
+      expect([...new Set(asked)].sort(), `refs @tanstack/db ${version} asks for`).toEqual(SENT[name])
       t.close()
     })
   }
 })
 
 // A server render reads each request once with `readSyncSnapshot`, and a refused
-// read throws, so `preload()` rejects. On 0.9 and later a limited query ordered by
+// read throws, so `preload()` rejects. A limited query ordered by
 // a nested field also makes a tie request whose `where` holds the nested path.
-describe(`a server render of the same shapes (@tanstack/db ${line})`, () => {
+describe(`a server render of the same shapes (@tanstack/db ${version})`, () => {
   for (const [name, { build, index }] of Object.entries(SHAPES)) {
     it(name, async () => {
       const r = `refssr-${crypto.randomUUID()}`
@@ -356,8 +320,7 @@ describe("a rewritten request is shared and released", () => {
     await lq.preload()
     await waitFor(() => rowsOf(lq) === rowsOf(local))
     await sleep(50)
-    // On 0.9 and later core also asks for the boundary ties, with a `where` on the
-    // nested path. Widened, that is the request already held: no frame.
+    // Core also asks for the boundary ties, with a `where` on the nested path. Widened, that is the request already held: no frame.
     expect(wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)).toEqual(["sub"])
     await lq.cleanup()
     await waitFor(() => messages.size === 0)
@@ -368,9 +331,8 @@ describe("a rewritten request is shared and released", () => {
   })
 
   it("a cursor request under a watch that holds its whole where sends nothing", async () => {
-    // Indexed, so growing the window makes core ask for more with a cursor (0.9 and
-    // later; 0.8.6 sends none for this shape). The watch was opened with no limit
-    // and holds every row, so there is nothing to fetch.
+    // Indexed, so growing the window makes core ask for more with a cursor.
+    // The watch was opened with no limit and holds every row, so there is nothing to fetch.
     const r = `refcursor-${crypto.randomUUID()}`
     await seed(r)
     const wire: Array<Record<string, unknown>> = []
@@ -383,7 +345,7 @@ describe("a rewritten request is shared and released", () => {
     await setWindow(lq, 4)
     await waitFor(() => rowsOf(lq) === rowsOf(local))
     await sleep(50)
-    expect(asked.some((a) => a.includes(" cursor "))).toBe(!db08)
+    expect(asked.some((a) => a.includes(" cursor "))).toBe(true)
     expect(wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)).toEqual(["sub"])
     t.close()
   })
