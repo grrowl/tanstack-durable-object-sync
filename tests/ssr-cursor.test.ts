@@ -167,7 +167,7 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
           for (const l of listeners.get(type) ?? []) l(ev)
         },
         ws: {
-          send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer | string) as ClientFrame),
+          send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
           close: () => {
             fake.closeCalled = true // close event delivery is the TEST's choice
           },
@@ -240,7 +240,7 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
         },
         ws: {
           send: (data: string | ArrayBuffer | ArrayBufferView) =>
-            fake.sent.push(codec.decode(data as ArrayBuffer | string) as ClientFrame),
+            fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
           close: () => {},
           addEventListener: (type: string, l: (ev: { data?: unknown }) => void) => {
             const arr = listeners.get(type) ?? []
@@ -290,7 +290,7 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
     let openNow!: (ws: WebSocketLike) => void
     const sent: Array<ClientFrame> = []
     const ws: WebSocketLike = {
-      send: (data) => sent.push(codec.decode(data as ArrayBuffer | string) as ClientFrame),
+      send: (data) => sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
       close: () => {},
       addEventListener: () => {},
       removeEventListener: () => {},

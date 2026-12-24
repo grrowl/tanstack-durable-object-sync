@@ -71,7 +71,7 @@ Be clear-eyed about what backs the guarantee before you build on it.
   mixin over a partyserver-like fake and pins the safety properties: sockets are
   tag-partitioned, upgrades are path-partitioned, host traffic is delegated to
   `super`, the host's `sql` method is not shadowed, host tables get no triggers,
-  a legacy untagged socket still syncs, and the two side effects default off
+  an untagged socket is never claimed, and the two side effects default off
   with `configure` as a working toggle.
 - **Verified by source audit at pinned versions.** The claims about the real
   hosts (partyserver filters foreign sockets on `__pk`; `Agent` and `Think` add

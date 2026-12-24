@@ -10,6 +10,16 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Changed
 
+- **BREAKING: the wire is always MessagePack.** The `codec` option of
+  `WebSocketTransport` and the JSON frame codec are gone. The server never read
+  JSON frames, so a transport with that option could not sync. A text message
+  is never a frame: both sides ignore it.
+- **BREAKING: a `SyncDurableObject` serves only the sockets it accepted for
+  sync.** It used to treat every socket of the object as a sync socket, so that
+  sockets accepted by 0.4.0 or older survived the upgrade. A hibernating
+  WebSocket you accept yourself is now left alone.
+  Such a socket can stay open if the object hibernated across the deploy, and it
+  then gets no changes until its client reconnects, for example on a page reload.
 - **BREAKING: `@tanstack/db` 1.x only.** The peer range is `>=1.0.0-rc.1`, which
   includes the 1.0 release candidates. Apps on `@tanstack/db` 0.8 to 0.15 stay
   on 0.8.x of this package. A collection whose first load failed recovers
@@ -94,6 +104,26 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A write runs at most once per `txId`, also across a restart.** A command that
+  awaited when the Durable Object restarted ran a second time when the client
+  sent it again, so it could write its rows twice. A command now reserves its
+  `txId` before it runs. If the object restarts before it settles, the resend is
+  rejected with the new code `OUTCOME_UNKNOWN` and nothing runs. A mutation's
+  receipt is now stored in the same transaction as its writes. A command whose
+  result is too large to store (about 2 MB) is rejected with `NON_SERIALIZABLE`;
+  it used to get no reply.
+- **What a command wrote reaches clients when the command fails.** A command
+  that deleted rows and then threw, or returned a result the wire cannot carry,
+  was rejected without a broadcast, so connected clients kept the deleted rows.
+  Its writes are now broadcast on every exit. A command is still not
+  all-or-nothing: what it wrote before the throw stays written.
+- **A lost frame ends the connection instead of leaving wrong rows.** The
+  server swallowed an error from `send`, and the client ignored a frame it could
+  not decode. The frames after it still arrived, so the client looked up to date
+  with a change missing. The server now closes that socket with 1011, and the
+  client drops it. The normal reconnect then fetches what was missed. The client
+  ignores text messages, which are never frames, so a keepalive `ping` and
+  `pong` of your own is unaffected.
 - **SSR: a render answers every read an on-demand collection makes.** A
   render failed when a query was answered by a fetch: a request that an
   earlier query covers (for example a list and a detail row of one table), on

@@ -1,6 +1,9 @@
-// Mutation/command dedup (exactly-once under client retry). Every mut/call
-// outcome is recorded by client-generated txId; a retry replays the stored
-// outcome instead of re-running the handler (and re-doing its side effects).
+// Mutation/command dedup (at most once per txId, also across a restart). Every
+// mut/call outcome is recorded by client-generated txId; a retry replays the
+// stored outcome instead of re-running the handler (and re-doing its side
+// effects). A mutation's receipt is stored in its own transaction. A command has
+// none, so it stores the receipt for "never settled" before it runs (reserveTx),
+// and its real outcome replaces that.
 //
 // Retention is INDEPENDENT of changelog retention (ADR-0002 C5): a fully
 // current client can still retry an old txId, so this table is swept on its
@@ -41,10 +44,10 @@ export function recordTx(
   errorCode: string | null,
   result: string | null,
 ): void {
-  // INSERT OR IGNORE: the first recorded outcome wins; a racing retry never
-  // clobbers it.
+  // REPLACE: a command's outcome takes the place of its reservation. Nothing else
+  // is replaced, because a txId with a receipt never runs again.
   sql.exec(
-    "INSERT OR IGNORE INTO _sync_seen_tx(tx_id, ok, cursor, error, error_code, result, ts) VALUES (?, ?, ?, ?, ?, ?, unixepoch()*1000)",
+    "INSERT OR REPLACE INTO _sync_seen_tx(tx_id, ok, cursor, error, error_code, result, ts) VALUES (?, ?, ?, ?, ?, ?, unixepoch()*1000)",
     txId,
     ok ? 1 : 0,
     cursor,
@@ -52,6 +55,14 @@ export function recordTx(
     errorCode,
     result,
   )
+}
+
+/** Reserve a command's txId before it runs, as the receipt a resend gets if the
+ *  object restarts before the command settles. While the command still runs, a
+ *  resend waits for it and does not read this. */
+export function reserveTx(sql: SqlStorage, txId: string): void {
+  const message = "the object restarted while the command ran; it may have run in part, and was not run again"
+  recordTx(sql, txId, false, null, message, "OUTCOME_UNKNOWN", null)
 }
 
 /** Encode a command result for storage; null for `undefined`. Throws (via the

@@ -14,7 +14,7 @@
 // The socket opener is injectable: the browser default is `new WebSocket(url)`;
 // other runtimes (and tests) provide an already-connected socket.
 
-import { createFrameCodec, type FrameCodec, type WireOut } from "../wire/frame-codec.ts"
+import { createFrameCodec } from "../wire/frame-codec.ts"
 import { type ClientFrame, POSITION, type RowOp, type ServerFrame } from "../wire/frames.ts"
 
 /** Minimal structural socket — satisfied by both browser WebSocket and a
@@ -190,7 +190,6 @@ export interface TransportOptions {
    *  discards and closes the socket if `open()` ever resolves), but a
    *  never-resolving handshake then leaks; custom openers SHOULD honour it. */
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
-  codec?: FrameCodec
   /** Confirmation/await timeout in ms. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
@@ -219,7 +218,7 @@ interface TxWaiter {
   timer: ReturnType<typeof setTimeout>
   /** The encoded frame, retained so an unexpected close can replay it through the
    *  server's dedup table on reconnect (issue #39 / ADR-0021). */
-  frame: WireOut
+  frame: Uint8Array
   /** True once an unexpected close has swapped this waiter's generic-timeout timer
    *  for the bounded ConnectionLostError timer and marked it for replay-on-reconnect. */
   parked: boolean
@@ -251,7 +250,7 @@ export class WebSocketTransport<Api = unknown> {
   declare readonly __api?: Api
   private ws: WebSocketLike | null = null
   private connectPromise: Promise<void> | null = null
-  private readonly codec: FrameCodec
+  private readonly codec = createFrameCodec()
   private readonly timeoutMs: number
   private readonly open: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
   /** The in-flight handshake's abort controller, so close() can tear down a
@@ -309,7 +308,6 @@ export class WebSocketTransport<Api = unknown> {
   private closeEpoch = 0
 
   constructor(opts: TransportOptions) {
-    this.codec = opts.codec ?? createFrameCodec()
     this.timeoutMs = opts.timeoutMs ?? 5000
     this.reconnectDelay =
       typeof opts.reconnectDelay === "function" ? opts.reconnectDelay : defaultReconnectDelay(opts.reconnectDelay ?? 250)
@@ -448,11 +446,11 @@ export class WebSocketTransport<Api = unknown> {
       }
       // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
       // binary frames arrive as ArrayBuffer (workerd already does). Without this
-      // the codec can't decode and every server frame is silently dropped.
+      // no frame decodes, and each one would drop the socket.
       try {
         ;(ws as { binaryType?: string }).binaryType = "arraybuffer"
       } catch {
-        /* some socket impls don't expose binaryType; codec handles AB/Uint8Array */
+        /* some socket impls don't expose binaryType */
       }
       ws.addEventListener("message", (ev) => {
         // Only the CURRENT socket speaks for the STREAM. An abandoned socket
@@ -468,29 +466,11 @@ export class WebSocketTransport<Api = unknown> {
         // reconnect first). A `page` is a snapshot, not an outcome: the fresh
         // socket's replay may already have deleted a row it carries, so a stale
         // page FAILS its fetch rather than resurrect that row (ADR-0023).
-        this.onMessage(ev.data, this.ws !== ws)
+        this.onMessage(ev.data, ws)
       })
       ws.addEventListener("close", (ev) => {
-        // Only the CURRENT socket's close may detach/reconnect. A stale
-        // socket's late close (delivered after close()+connect() installed a
-        // fresh socket) must not null the live connection (codex review).
-        if (this.ws !== ws) return
-        this.ws = null
-        this.connectPromise = null
-        if (this.intentionallyClosed) return // close() owns pendingTx teardown
-        this.resetBackoffIfHealthy()
-        // Auto-reconnect on an unexpected drop while subscriptions are active.
-        if (this.handlers.size > 0) {
-          // Hold in-flight mut/call for dedup replay on reconnect (issue #39)
-          // BEFORE scheduling — a terminal policy then fails them typed below.
-          this.parkPendingForReplay()
-          const { code, reason } = ev as { code?: number; reason?: string }
-          this.scheduleReconnect(code, reason)
-        } else {
-          // No subscriptions → ADR-0016 does not reconnect, so no replay can ever
-          // learn the outcome: settle the in-flight mut/call now, typed (issue #39).
-          this.failPendingConnectionLost()
-        }
+        const { code, reason } = ev as { code?: number; reason?: string }
+        this.onDrop(ws, code, reason)
       })
       this.ws = ws
       this.wsOpenedAt = Date.now()
@@ -527,6 +507,30 @@ export class WebSocketTransport<Api = unknown> {
       }
     })
     return p
+  }
+
+  /** `ws` stopped speaking for the stream without a close(): detach it, then
+   *  reconnect or settle what was in flight. */
+  private onDrop(ws: WebSocketLike, code?: number, reason?: string): void {
+    // Only the CURRENT socket's close may detach/reconnect. A stale
+    // socket's late close (delivered after close()+connect() installed a
+    // fresh socket) must not null the live connection (codex review).
+    if (this.ws !== ws) return
+    this.ws = null
+    this.connectPromise = null
+    if (this.intentionallyClosed) return // close() owns pendingTx teardown
+    this.resetBackoffIfHealthy()
+    // Auto-reconnect on an unexpected drop while subscriptions are active.
+    if (this.handlers.size > 0) {
+      // Hold in-flight mut/call for dedup replay on reconnect (issue #39)
+      // BEFORE scheduling — a terminal policy then fails them typed below.
+      this.parkPendingForReplay()
+      this.scheduleReconnect(code, reason)
+    } else {
+      // No subscriptions → ADR-0016 does not reconnect, so no replay can ever
+      // learn the outcome: settle the in-flight mut/call now, typed (issue #39).
+      this.failPendingConnectionLost()
+    }
   }
 
   /** Consult the policy and either arm the next reconnect attempt or stop. */
@@ -810,10 +814,7 @@ export class WebSocketTransport<Api = unknown> {
     // optimistic overlay rolls back promptly. Encode once; the bytes are
     // reused for the actual send.
     const encoded = this.codec.encode(frame)
-    // A string frame (the JSON debug codec) goes over the wire as UTF-8 —
-    // measure bytes, not UTF-16 code units, or non-ASCII payloads undercount
-    // and slip past the guard only to die at the edge cap (codex review).
-    const bytes = typeof encoded === "string" ? new TextEncoder().encode(encoded).byteLength : encoded.byteLength
+    const bytes = encoded.byteLength
     if (bytes > MAX_FRAME_BYTES) {
       throw new MutationRejectedError(
         `frame too large (${bytes} bytes > the ${MAX_FRAME_BYTES}-byte inbound WebSocket edge cap)`,
@@ -854,16 +855,30 @@ export class WebSocketTransport<Api = unknown> {
     this.sendRaw(this.codec.encode(frame))
   }
 
-  private sendRaw(data: WireOut): void {
+  private sendRaw(data: Uint8Array): void {
     if (!this.ws) throw new Error("transport not connected")
     this.ws.send(data)
   }
 
-  private onMessage(data: unknown, stale = false): void {
+  private onMessage(data: unknown, ws: WebSocketLike): void {
+    // Every frame is binary. A text message is the app's own, such as the
+    // object's "pong" to a keepalive "ping" sent by a custom `open`.
+    if (typeof data === "string") return
+    const stale = this.ws !== ws
     let frame: ServerFrame
     try {
-      frame = this.codec.decode(data as ArrayBuffer | string) as ServerFrame
-    } catch {
+      frame = this.codec.decode(data as ArrayBuffer) as ServerFrame
+    } catch (e) {
+      if (stale) return
+      // A frame is lost, and a later boundary would claim it arrived. Drop the
+      // socket; the normal reconnect resumes from before the gap.
+      console.error("tanstack-durable-object-sync: undecodable frame; reconnecting", e)
+      this.onDrop(ws)
+      try {
+        ws.close()
+      } catch {
+        /* already dead */
+      }
       return
     }
     switch (frame.t) {

@@ -13,7 +13,7 @@
 
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
-import { createFrameCodec, type WireOut } from "../src/wire/frame-codec.ts"
+import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 
 const codec = createFrameCodec()
@@ -32,7 +32,7 @@ function send(ws: WebSocket, frame: ClientFrame): void {
 }
 
 /** Send a raw, already-encoded value (for malformed-frame and oversize tests). */
-function sendRaw(ws: WebSocket, data: WireOut): void {
+function sendRaw(ws: WebSocket, data: Uint8Array): void {
   ws.send(data)
 }
 

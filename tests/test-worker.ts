@@ -178,6 +178,15 @@ export const testSchema = sync.schema({
     boom: sync.command()(() => {
       throw new Error("command boom")
     }),
+    // Deletes every row, then fails after an await: by a throw, with a result the
+    // wire cannot carry, or with one too large to store in the receipt. The delete
+    // stays, so clients must see it.
+    clearThenFail: sync.command<"throw" | "wide" | "huge">()(async ({ args, sql }) => {
+      sql.exec("DELETE FROM messages")
+      await Promise.resolve()
+      if (args === "throw") throw new Error("failed after writing")
+      return args === "wide" ? 2n ** 64n : "x".repeat(3_000_000)
+    }),
     // A result the binary wire cannot carry.
     wideResult: sync.command()(() => 2n ** 64n),
     // Carries an args Standard Schema — exercises command-args validation. As for
@@ -301,6 +310,12 @@ export const gatedSchema = sync.schema({
         return { n: Array.from(sql.exec("SELECT n FROM bumps"))[0]!.n as number }
       },
     }),
+    // Writes a row, then awaits: a second run for the same txId adds a second row.
+    append: sync.command<{ tag: string }>()(async ({ args, sql }) => {
+      sql.exec("INSERT INTO gated(id, body) VALUES (?, ?)", crypto.randomUUID(), args.tag)
+      await parkAt(args.tag)
+      return { rows: Array.from(sql.exec("SELECT count(*) AS c FROM gated WHERE body = ?", args.tag))[0]!.c as number }
+    }),
     echo: sync.command<unknown>()(({ args }) => ({ echoed: args })),
   },
 })
@@ -325,6 +340,12 @@ export class GatedTestDO extends SyncDurableObject<unknown, Claims> {
   /** How many authorize calls have reached the gate `tag`. */
   gateParked(tag: string): number {
     return gateFor(tag).parked
+  }
+
+  /** Let later calls through the gate `tag`, and wake none of those parked: they
+   *  belong to an aborted instance, which cannot be resumed from this one. */
+  gateOpen(tag: string): void {
+    gateFor(tag).open = true
   }
 
   /** Open the gate `tag`: release every parked authorize, and let later ones through. */
