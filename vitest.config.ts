@@ -4,7 +4,7 @@ import { defineConfig } from "vitest/config"
 // Tests run inside workerd (via miniflare) so Durable Objects behave like
 // production. Pure-TS units (e.g. the wire codec) run here too — workerd is a
 // V8 isolate, so they execute identically and we keep a single runner.
-export default defineConfig({
+const workerd = {
   plugins: [
     cloudflareTest({
       singleWorker: true,
@@ -33,6 +33,21 @@ export default defineConfig({
     }),
   ],
   test: {
+    name: "workerd",
     include: ["tests/**/*.test.ts"],
   },
-})
+}
+
+// React's server and browser halves, which workerd cannot host: they need a DOM.
+const react = {
+  // react-db pins its own @tanstack/db; a second copy would not know our collections.
+  resolve: { dedupe: ["@tanstack/db", "react", "react-dom"] },
+  test: {
+    name: "react",
+    environment: "node",
+    include: ["tests/**/*.test.tsx"],
+    server: { deps: { inline: [/@tanstack\/react-db/] } },
+  },
+}
+
+export default defineConfig({ test: { projects: [workerd, react] } })
