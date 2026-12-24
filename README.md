@@ -906,6 +906,13 @@ These are the things [the contract](./docs/contract.md) does not promise.
   U+FFFF can show another window. See the note on text ordering above.
 - **A NUL character inside text that `like` matches.** SQLite stops reading there.
 - **Updates of single columns.** A changed row is sent whole.
+- **A limited list while offline.** When a row leaves a limited on-demand list, the list
+  asks the server for the next row and applies no further change until the answer arrives.
+  Offline, that lasts until the connection is back: a write that was refused can stay on
+  screen and a newer one can stay hidden, with no error. The list is right within a moment
+  of reconnecting. Show the transport's connection state beside such a list.
+- **A "load older" that failed on a dead connection** can make `@tanstack/db` load the
+  whole collection when it recovers. The rows shown are right.
 - **Protection of a `txId` from someone who already holds it.** Every write has a random
   id, its `txId`, and the server never sends it to anyone else. A person who has it, and
   is connected to the same object, can read the stored result of that write, or make a
