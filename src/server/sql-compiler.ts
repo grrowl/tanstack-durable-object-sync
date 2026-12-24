@@ -120,10 +120,14 @@ function column(node: unknown, names: Set<string>): string {
 
 function literal(node: unknown, params: Array<unknown>): string {
   if (!isNode(node) || node.type !== "val") throw new UnsupportedPredicateError("comparison value must be a literal")
-  // workerd cannot bind a bigint (README: not supported in Durable Object storage).
-  // Not dropped as `in` drops it: `gt`/`lt` compare a bigint with a number.
-  if (typeof node.value === "bigint") throw new UnsupportedPredicateError("a bigint comparison value is not supported")
-  params.push(node.value)
+  // Any other value is bound as something the evaluator does not compare with (a
+  // Date and a boolean as text, NaN as NULL), or cannot be bound at all (a bigint).
+  // Not dropped as `in` drops it: `gt`/`lt` can still match.
+  const v = node.value
+  if (v != null && typeof v !== "string" && (typeof v !== "number" || Number.isNaN(v))) {
+    throw new UnsupportedPredicateError("a comparison value must be a string, a number or null")
+  }
+  params.push(v)
   return "?"
 }
 

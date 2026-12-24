@@ -644,7 +644,8 @@ show. The conventions, what's verified and how, and the full
   `LIMIT_EXCEEDED` (ADR-0012).
 - **A condition the server cannot read exactly as the client does** (a nested
   field, a function on a column such as `upper()` or `length()`, `ilike`, a `like`
-  pattern with a `_` or over 50 bytes) is checked by the client: an on-demand query
+  pattern with a `_` or over 50 bytes, a `Date`, a
+  boolean or bytes to compare with) is checked by the client: an on-demand query
   loads every row the rest of its `where` matches, or the whole collection when
   nothing else is left, and an eager collection's own `where` is refused with
   `UNSUPPORTED_QUERY`.

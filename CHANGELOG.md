@@ -20,7 +20,7 @@ While pre-1.0, the public API may change between 0.x releases.
   The second is fixed by a fourth trigger per collection. Rows left behind
   before this release stay until the client takes a fresh snapshot.
 - **The server matched some text differently from the client, so a row could show
-  and then go at its next change, or be missing.** Four cases:
+  and then go at its next change, or be missing.** Five cases:
   - A `_` in a `like` pattern matches an emoji in SQLite and not in the client.
     Such a pattern is no longer sent to SQLite. An on-demand query loads the rows
     the rest of its `where` matches and the client filters. An eager collection
@@ -31,6 +31,11 @@ While pre-1.0, the public API may change between 0.x releases.
     that collation. Every column is now compared and sorted by its exact text. An
     index with another collation no longer serves these queries, so if you have
     one, add an index with `COLLATE BINARY`.
+  - A `Date`, a boolean, `NaN` or bytes as the value to compare with reached SQLite
+    as something else, so `gt(m.at, new Date())` on a column of numbers matched
+    nothing. The client now does such a comparison in an on-demand query, and an
+    eager `where` with one is refused with `UNSUPPORTED_QUERY`. Compare with a
+    number or a string to let the server filter.
   - On a host with its own base class, `like` ignored case unless you set
     `configure({ caseSensitiveLike: true })`. Without it, a query that uses `like`
     is now refused with `UNSUPPORTED_QUERY`.

@@ -196,6 +196,28 @@ describe("`like` matches text only", () => {
   }
 })
 
+describe("a comparison value SQLite reads in another way is left to the client", () => {
+  // The evaluator compares a Date by its time, false as 0, and so on. SQLite gets
+  // text for the first two, and has no NaN.
+  const rows = [{ id: "low", body: 1 }, { id: "high", body: 200 }] as unknown as Array<Row>
+  const VALUES: Record<string, unknown> = { Date: new Date(100), boolean: true, NaN: Number.NaN, bytes: new Uint8Array([1]) }
+  for (const [kind, value] of Object.entries(VALUES)) {
+    it(`${kind}: on-demand gives the client's answer, eager is refused`, async () => {
+      const room = await seed(env.SYNC_DO, rows, "CREATE TABLE messages (id TEXT PRIMARY KEY, body)")
+      const t = transportFor(`/sync/${room}`)
+      for (const op of [gt, lt]) {
+        const build = (m: any) => (q: any) => q.from({ m }).where(({ m }: any) => op(m.body, value as never)).orderBy(({ m }: any) => m.id)
+        const lq = createLiveQueryCollection(build(createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }))))
+        await lq.preload()
+        expect(lq.toArray.map((r: any) => r.id), op.name).toEqual(await expected(rows, build))
+      }
+      const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where: fn("gt", ref("body"), val(value)) }))
+      await expect(c.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
+      t.close()
+    })
+  }
+})
+
 describe("a column with its own collation is compared as the client compares it", () => {
   const rows = rowsOf(["hello", "HELLO", "b", "B", "a "])
   const COLLATIONS = ["NOCASE", "RTRIM"]

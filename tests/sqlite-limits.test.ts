@@ -204,14 +204,13 @@ describe("on these shapes the compiler accepts no statement SQLite rejects for a
     await expectSafeEdges([{ label: "balanced or", cases: range(n - 3, n + 1).map((c) => ({ where: balanced(c) })), tables: ["m"], slack: 1 }])
   })
 
-  it("one bound value (2 200 000 bytes): a JSON list, a string, bytes", async () => {
+  it("one bound value (2 200 000 bytes): a JSON list, a string", async () => {
     await expectSafeEdges([
       // `["…"]` adds 4 bytes around the string.
       { label: "in list of one long string", cases: [2_199_998, 2_199_999, 2_200_000, 2_200_001].map((b) => ({ where: fn("in", ref("id"), val(["x".repeat(b - 4)])) })), slack: 1 },
       { label: "in list of 7-digit integers", cases: [274_998, 274_999, 275_000, 275_001].map((c) => ({ where: fn("in", ref("n"), val(Array(c).fill(1234567))) })), slack: 1 },
       // "é" is 2 bytes of UTF-8.
       { label: "eq string", cases: [1_099_999, 1_100_000, 1_100_001].map((c) => ({ where: eqc("body", "é".repeat(c)) })), slack: 1 },
-      { label: "eq bytes", cases: [2_199_999, 2_200_000, 2_200_001].map((b) => ({ where: eqc("body", new Uint8Array(b)) })), slack: 1 },
     ])
   })
 
