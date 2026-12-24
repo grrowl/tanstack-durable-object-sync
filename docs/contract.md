@@ -99,6 +99,8 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
   text can show another window. Sort locally over the whole subset when that matters.
 - A NUL character inside text matched by `like`.
 - Column-level patches. Full rows are sent.
+- Changes to a limited list while it waits offline for its next row. It is right again when the
+  connection is back.
 - Protection of a `txId` from a party who already holds it. Ids are random and never sent to others.
 
 ## How we decide
