@@ -774,6 +774,29 @@ describe("through real collections", () => {
     expect(next.get("a")).toMatchObject({ body: "x" })
   })
 
+  it("an on-demand query that waits for another's rows and then for its own page has one time limit", async () => {
+    // The list's snapshot covers the narrower query, which then asks for its page.
+    // The snapshot takes most of the limit and the page never comes.
+    const { t, sockets } = fakes({ timeoutMs: 400 })
+    const source = onDemand(t as unknown as WebSocketTransport<TestApi>)
+    const list = query(source, "x")
+    const detail = createLiveQueryCollection((q) =>
+      q.from({ m: source }).where(({ m }) => eq(m.body, "x")).where(({ m }) => eq(m.id, "a")),
+    )
+    const start = Date.now()
+    const listed = list.preload()
+    const waiting = caught(detail.preload())
+    await expect.poll(() => sockets[0]?.sent.some((f) => f.t === "sub")).toBe(true)
+    await sleep(250)
+    const sub = sockets[0]!.sent.find((f) => f.t === "sub") as Extract<ClientFrame, { t: "sub" }>
+    sockets[0]!.frame({ t: "snap-end", sub: sub.subId, seq: "1" })
+    await listed
+    await expect.poll(() => sockets[0]!.sent.some((f) => f.t === "fetch")).toBe(true)
+    expect((await waiting).message).toMatch(/no answer within 400 ms/)
+    expect(Date.now() - start).toBeLessThan(550) // two limits would be 650
+    t.close()
+  })
+
   it("a collection the server stops serving fails, and its neighbour on the socket keeps working", async () => {
     // The object wakes with a schema that no longer has the collection of a live
     // subscription. Simulated on the stored row, before the wake.

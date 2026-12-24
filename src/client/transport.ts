@@ -79,7 +79,9 @@ export interface Transport<Api = unknown> {
   ): void
   unsubscribe(subId: string): void
   sendMut(frame: Extract<ClientFrame, { t: "mut" }>): Promise<{ result?: unknown }>
-  fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>>
+  /** One page of rows. Its time limit counts from `askedAt` (default: now), so a
+   *  request that first waited for something else has one limit in all. */
+  fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt?: number): Promise<Array<unknown>>
   close(): void
   readonly appliedCursor: string
   /** True once this transport has established a stream position of its own —
@@ -697,14 +699,14 @@ export class WebSocketTransport<Api = unknown> {
   ) as CallProxy<Api>
 
   /** One-shot page fetch; resolves with the page's rows. No live subscription. */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
     if (this.ended) throw this.ended
     const id = frame.fetchId
     if (this.pages.has(id)) throw new Error(`fetchId already in flight: ${id}`)
     const encoded = this.codec.encode(frame)
     if (encoded.byteLength > MAX_FRAME_BYTES) throw new Error(tooLarge(encoded.byteLength))
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => take(this.pages, id)?.reject(this.timeLimit(`fetch '${id}'`)), this.timeoutMs)
+      const timer = setTimeout(() => take(this.pages, id)?.reject(this.timeLimit(`fetch '${id}'`)), askedAt + this.timeoutMs - Date.now())
       this.pages.set(id, { frame: encoded, resolve, reject, timer })
       if (this.ws) this.send(encoded)
       else void this.dial()

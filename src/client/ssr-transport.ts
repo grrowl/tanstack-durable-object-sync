@@ -81,7 +81,7 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
     limit?: number,
     _since?: string,
   ): void {
-    this.read(collection, where, orderBy, limit)
+    this.read(Date.now(), collection, where, orderBy, limit)
       .then((rows) => {
         // Key is derived by the adapter via getKey(row); snap keys are advisory.
         for (const row of rows) handler.onSnap(undefined, row)
@@ -91,13 +91,13 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
   }
 
   /** One snapshot read; its position joins the render's MIN cursor. */
-  private async read(collection: string, where: unknown, orderBy: unknown, limit?: number) {
+  private async read(askedAt: number, collection: string, where: unknown, orderBy: unknown, limit?: number) {
     const { timeoutMs = 10_000 } = this.opts
     let timer: ReturnType<typeof setTimeout> | undefined
     const answer = await Promise.race([
       this.opts.read({ collection, where: plain(where), orderBy: plain(orderBy), limit }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`read of '${collection}' had no answer within ${timeoutMs} ms`)), timeoutMs)
+        timer = setTimeout(() => reject(new Error(`read of '${collection}' had no answer within ${timeoutMs} ms`)), askedAt + timeoutMs - Date.now())
       }),
     ]).finally(() => clearTimeout(timer))
     if ("error" in answer) throw new ReadRejectedError(answer.error)
@@ -123,16 +123,16 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
    *  no delta stream to slot them into, and both join the MIN cursor, so the
    *  hydration catch-up replays whatever changed between them. A row in both
    *  is written once (installPage). */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
     const { collection, where, cursor, orderBy, limit } = frame
-    if (cursor == null) return this.read(collection, where, orderBy, limit)
+    if (cursor == null) return this.read(askedAt, collection, where, orderBy, limit)
     // As the server: without both halves the ties read would be an unbounded scan.
     if (cursor.whereCurrent == null || cursor.whereFrom == null) {
       throw new Error(`fetch on '${collection}' rejected during SSR: malformed cursor`)
     }
     const and = (a: unknown, b: unknown): unknown => (a == null ? b : { type: "func", name: "and", args: [plain(a), plain(b)] })
-    const ties = await this.read(collection, and(where, cursor.whereCurrent), orderBy)
-    const page = await this.read(collection, and(where, cursor.whereFrom), orderBy, limit)
+    const ties = await this.read(askedAt, collection, and(where, cursor.whereCurrent), orderBy)
+    const page = await this.read(askedAt, collection, and(where, cursor.whereFrom), orderBy, limit)
     return [...ties, ...page]
   }
 

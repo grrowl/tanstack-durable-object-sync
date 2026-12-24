@@ -696,6 +696,7 @@ export function doCollectionOptions(opts: {
       /** A request a watch covers: its exact rows in one fetch, once the DO has
        *  accepted the watch. */
       const fetchCovered = async (acq: Acquisition, o: LoadSubsetOptions, w: Watch): Promise<void> => {
+        const askedAt = Date.now()
         await w.accepted
         if (!alive || acq.released || acq.gen !== gen) return
         const page = await transport.fetch({
@@ -705,7 +706,7 @@ export function doCollectionOptions(opts: {
           where: o.where,
           orderBy: o.orderBy,
           limit: o.limit,
-        })
+        }, askedAt)
         // Released by every owner, or from before a truncate: install nothing. An
         // acquisition can be shared, so one owner's abort does not cancel it —
         // core releases an aborted owner, and the last release sets `released`.
