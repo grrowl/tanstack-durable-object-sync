@@ -34,10 +34,12 @@ While pre-1.0, the public API may change between 0.x releases.
   - On a host with its own base class, `like` ignored case unless you set
     `configure({ caseSensitiveLike: true })`. Without it, a query that uses `like`
     is now refused with `UNSUPPORTED_QUERY`.
-- **`ilike` works in an on-demand query.** It used to fail with
-  `UNSUPPORTED_QUERY`. The server has no `ilike`, so the query loads every row the
-  rest of its `where` matches and the client filters. An eager collection with one
-  in its `where` is still refused.
+- **An on-demand query works with any condition the client can check.** A function
+  on a column such as `upper()`, `ilike`, a `like` pattern over 50 bytes and a
+  query over a limit of SQLite used to fail with `UNSUPPORTED_QUERY`. Now each
+  part of an `and` that the server cannot read is left to the client, which loads
+  the rows the rest of the `where` matches, or the whole collection when nothing
+  else is left. An eager collection's own `where` is still refused.
 
 ### Changed
 

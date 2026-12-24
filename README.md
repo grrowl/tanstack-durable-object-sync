@@ -549,8 +549,8 @@ browser-verified.
 > **every row the rest of its `where` matches** and filters, sorts and cuts them
 > itself. The query is right, on the socket and in a server render, but its
 > `limit` saves nothing, and a `where` with nothing else in it loads the whole
-> collection. This happens for a nested field such as `m.title.length`, in an
-> `orderBy` or a `where`. Two costs follow. A server render ships every one of
+> collection. This happens, for example, for a nested field such as
+> `m.title.length`, in an `orderBy` or a `where`. Two costs follow. A server render ships every one of
 > those rows in the page. And when the whole collection was loaded this way, it stays loaded and
 > live for as long as any other query on that collection is mounted, because
 > that one subscription now covers them all. See ADR-0023.
@@ -642,23 +642,17 @@ show. The conventions, what's verified and how, and the full
   do not put users who distrust each other in one Durable Object (ADR-0012 D4).
   An id you supply must be at most 256 bytes: a longer `txId` is rejected with
   `LIMIT_EXCEEDED` (ADR-0012).
-- **`like` patterns over 50 bytes:** SQLite in a Durable Object accepts a LIKE
-  pattern of at most 50 bytes (`SQLITE_LIMIT_LIKE_PATTERN_LENGTH`, set by workerd;
-  Cloudflare's Durable Objects limits page lists it). A longer pattern is refused,
-  so a search box that builds `%term%` stops matching at 49 ASCII characters, or
-  about 17 CJK characters. The query then fails with `UNSUPPORTED_QUERY`.
-- **`ilike`, and a `like` pattern with a `_`,** are matched by the client only, because SQLite has no `ilike` and counts an emoji as one character where JavaScript counts two: an on-demand query loads every row the rest of its `where` matches, and an eager collection's own `where` is refused with `UNSUPPORTED_QUERY`.
+- **A condition the server cannot read exactly as the client does** (a nested
+  field, a function on a column such as `upper()` or `length()`, `ilike`, a `like`
+  pattern with a `_` or over 50 bytes) is checked by the client: an on-demand query
+  loads every row the rest of its `where` matches, or the whole collection when
+  nothing else is left, and an eager collection's own `where` is refused with
+  `UNSUPPORTED_QUERY`.
 - **A column the table does not have:** a `where` or `orderBy` that names a
   column the table does not have is refused with `UNSUPPORTED_QUERY`, and the server logs
   the name. Two names that used to
   return rows are refused too: a name in another letter case than the declared
   one (`BODY` for `body`), and `rowid`.
-- **A nested field in a query** (`eq(m.title.length, 3)`, or an `orderBy` on one)
-  loads every row the rest of the `where` matches, and the whole collection when
-  nothing else is left (see the note on ordering above). This is for on-demand
-  queries. An eager collection's own `where` on a nested field is still refused
-  and its first load fails. A frame built by hand that sends one to the
-  server is refused.
 
 ---
 

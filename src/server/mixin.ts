@@ -54,7 +54,7 @@ import {
   ValidationError,
 } from "./registry.ts"
 import {
-  andPredicates,
+  compileRead,
   compileSubsetQuery,
   isSqliteLimitError,
   UnsupportedPredicateError,
@@ -750,22 +750,16 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       }
 
       /** Compile a read and check its columns, or throw. The function it returns
-       *  runs it. With a cursor that is two SELECTs in one turn, so both halves see
-       *  the same database: first the rows that tie with the boundary, all of them,
-       *  then the next page, bounded by `limit` (ADR-0003, ADR-0005). */
+       *  runs it, in one turn, so both halves of a cursor read see the same database. */
       #compileRead(req: SyncSnapshotReq & { offset?: number }): () => Array<Row> {
         const coll = this.#collection(req.collection)
-        const { cursor, orderBy, limit } = req
+        const { cursor } = req
         // A missing `whereCurrent` would compose to an empty predicate and run the
         // ties SELECT unbounded: the full scan the operator floor exists to forbid.
         if (cursor != null && (cursor.whereCurrent == null || cursor.whereFrom == null)) {
           throw new ReadRefusal("UNSUPPORTED_QUERY", "malformed cursor")
         }
-        const selects =
-          cursor != null
-            ? [{ where: andPredicates(req.where, cursor.whereCurrent) }, { where: andPredicates(req.where, cursor.whereFrom), limit }]
-            : [{ where: req.where, limit, offset: req.offset }]
-        const queries = selects.map((s) => compileSubsetQuery(coll.table, { pk: coll.pk, orderBy, ...s }))
+        const queries = compileRead(coll.table, { ...req, pk: coll.pk })
         if (!this.#caseSensitiveLike && queries.some((q) => q.usesLike)) {
           throw new UnsupportedPredicateError("'like' needs `configure({ caseSensitiveLike: true })`: LIKE ignores case on this host")
         }

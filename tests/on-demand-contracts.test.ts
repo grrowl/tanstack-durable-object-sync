@@ -1,4 +1,4 @@
-import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, like, upper } from "@tanstack/db"
+import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, like } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -301,7 +301,7 @@ describe("release and reload (upstream: 'support a release/load gap')", () => {
 })
 
 describe("a refused subscription stays contained", () => {
-  it("an unsupported predicate beside a valid subset: the valid rows stay, no resubscribe storm", async () => {
+  it("a refused predicate beside a valid subset: the valid rows stay, no resubscribe storm", async () => {
     // A refusal is the error of its own query. It must not touch the collection.
     const r = room("refused")
     const frames: Array<string> = []
@@ -311,7 +311,7 @@ describe("a refused subscription stays contained", () => {
     const ok = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => gt(m.body, "02")))
     await ok.preload()
     await waitFor(() => ok.size === 3)
-    const bad = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(upper(m.body), "01")))
+    const bad = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq((m as unknown as { nope: string }).nope, "01")))
     await expect(bad.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
     await sleep(300)
     expect(frames.length).toBeLessThanOrEqual(3)

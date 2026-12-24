@@ -18,8 +18,11 @@
 //
 // Text is compared and sorted as BINARY whatever collation the column declares,
 // because the evaluator knows no other.
+//
+// The on-demand adapter runs this module too, to ask what the server can read, so
+// it must stay free of the workerd runtime.
 
-import { columnRefProblem, IDENT, isClientOnlyLike } from "../wire/column-ref.ts"
+import { columnRefProblem, IDENT } from "../wire/column-ref.ts"
 
 export class UnsupportedPredicateError extends Error {
   constructor(message: string) {
@@ -106,8 +109,7 @@ function isNode(x: unknown): x is Node {
  *
  *  The ref must have the one shape `columnRefProblem` accepts (ADR-0013
  *  amendment 2026-11-17, column references). `where` and `orderBy` both come
- *  here, and the on-demand adapter uses the same rule to decide which `orderBy`
- *  it can send. */
+ *  here. */
 function column(node: unknown, names: Set<string>): string {
   const problem = columnRefProblem(node)
   if (problem !== null) throw new UnsupportedPredicateError(problem)
@@ -241,7 +243,9 @@ function compileExpr(node: unknown, params: Array<unknown>, names: Set<string>):
       if (utf8Bytes(lit.value) > MAX_LIKE_PATTERN_BYTES) {
         throw new UnsupportedPredicateError(`'like' pattern is over ${MAX_LIKE_PATTERN_BYTES} bytes`)
       }
-      if (isClientOnlyLike(node)) {
+      // SQLite matches `_` with one code point and the evaluator with one UTF-16
+      // unit, so they disagree on an emoji. Neither has an escape for it.
+      if (lit.value.includes("_")) {
         throw new UnsupportedPredicateError("'like' with the '_' wildcard is not supported for server-side filtering")
       }
       // SQLite reads a number or bytes as text here; the evaluator gives false for
@@ -443,4 +447,19 @@ export function compileSubsetQuery(
   }
   // Values are bound and names are checked, so the text can only be the operator.
   return { sql, params, columns: [...names], usesLike: sql.includes(" LIKE ?") }
+}
+
+/** The SELECTs that answer one read. With a cursor that is two: the rows that tie
+ *  with the boundary, all of them, then the next page, bounded by `limit`
+ *  (ADR-0003, ADR-0005). */
+export function compileRead(
+  tbl: string,
+  req: SubsetQuery & { cursor?: { whereFrom: unknown; whereCurrent: unknown } },
+): Array<ReturnType<typeof compileSubsetQuery>> {
+  const { pk, where, orderBy, limit, offset, cursor } = req
+  const selects =
+    cursor != null
+      ? [{ where: andPredicates(where, cursor.whereCurrent) }, { where: andPredicates(where, cursor.whereFrom), limit }]
+      : [{ where, limit, offset }]
+  return selects.map((s) => compileSubsetQuery(tbl, { pk, orderBy, ...s }))
 }

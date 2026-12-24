@@ -1,4 +1,4 @@
-import { and, compileSingleRowExpression, createCollection, createLiveQueryCollection, eq, gt, ilike, inArray, like, localOnlyCollectionOptions, lt, not, or } from "@tanstack/db"
+import { and, BTreeIndex, compileSingleRowExpression, createCollection, createLiveQueryCollection, eq, gt, ilike, inArray, length, like, localOnlyCollectionOptions, lt, not, or, upper } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -98,6 +98,77 @@ describe("`ilike`, and a `_` in a like pattern, are never matched by the server"
       t.close()
     })
   }
+})
+
+// The adapter asks the server's own compiler what it accepts, so this holds for
+// whatever the compiler refuses for its shape: one case per kind of refusal.
+describe("on-demand: what the server refuses for its shape, the client filters", () => {
+  const rows = rowsOf(["a", "ab", "b", "B", "bb"])
+  const long = `a${"%".repeat(50)}`
+  const strings = Array.from({ length: 101 }, (_, i) => `x${i}`)
+  const all = (es: Array<any>) => (and as (...es: Array<any>) => any)(...es)
+  const any = (es: Array<any>) => (or as (...es: Array<any>) => any)(...es)
+  // `sent`: the operator that reaches the server, and how many conjuncts it has.
+  const CASES: Record<string, { where: (m: any) => any; sent: string | undefined }> = {
+    "a function on a column": { where: (m) => eq(upper(m.body), "B"), sent: undefined },
+    "length": { where: (m) => gt(length(m.body), 1), sent: undefined },
+    "and with a function": { where: (m) => and(gt(m.body, "a"), eq(upper(m.body), "B")), sent: "gt" },
+    "not of an and with a function": { where: (m) => not(and(gt(m.body, "a"), eq(upper(m.body), "B"))), sent: undefined },
+    "a like pattern over 50 bytes": { where: (m) => like(m.body, long), sent: undefined },
+    "two columns": { where: (m) => and(gt(m.body, "a"), not(eq(m.id, m.body))), sent: "gt" },
+    "one conjunct over a limit": { where: (m) => and(gt(m.body, "a"), any(strings.map((s) => eq(m.body, s)).concat(eq(m.body, "b")))), sent: "gt" },
+  }
+  for (const [name, { where, sent }] of Object.entries(CASES)) {
+    it(name, async () => {
+      const build = (m: any) => (q: any) => q.from({ m }).where(({ m }: any) => where(m)).orderBy(({ m }: any) => m.id)
+      const wire: Wire = []
+      const t = transportFor(`/sync/${await seed(env.SYNC_DO, rows)}`, wire)
+      const lq = createLiveQueryCollection(build(createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }))))
+      await lq.preload()
+      expect(lq.toArray.map((r: any) => r.id)).toEqual(await expected(rows, build))
+      expect(wire.filter((f) => f.t === "sub").map((f) => (f.where as { name?: string } | undefined)?.name)).toEqual([sent])
+      t.close()
+    })
+  }
+
+  it("conjuncts that only together are over a limit: some still reach the server", async () => {
+    const build = (m: any) => (q: any) => q.from({ m }).where(({ m }: any) => all([gt(m.body, "a"), ...strings.map((s) => not(eq(m.body, s)))])).orderBy(({ m }: any) => m.id)
+    const wire: Wire = []
+    const t = transportFor(`/sync/${await seed(env.SYNC_DO, rows)}`, wire)
+    const lq = createLiveQueryCollection(build(createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }))))
+    await lq.preload()
+    expect(lq.toArray.map((r: any) => r.id)).toEqual(await expected(rows, build))
+    const [sub] = wire.filter((f) => f.t === "sub")
+    expect((sub!.where as { args: Array<{ name: string }> }).args[0]!.name).toBe("gt")
+    t.close()
+  })
+
+  it("a window whose next page is over a limit only with its cursor still grows", async () => {
+    // 96 conjuncts fit, and do not with the cursor's own.
+    const many = strings.slice(0, 96)
+    const opts = { direction: "asc", nulls: "last", stringSort: "lexical" } as const
+    const build = (m: any) => (q: any) =>
+      q.from({ m }).where(({ m }: any) => all(many.map((s) => not(eq(m.body, s))))).orderBy(({ m }: any) => m.body, opts).limit(2)
+    const wire: Wire = []
+    const t = transportFor(`/sync/${await seed(env.SYNC_DO, rows)}`, wire)
+    const messages = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }))
+    messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: opts } })
+    const lq = createLiveQueryCollection(build(messages))
+    await lq.preload()
+    expect((wire.find((f) => f.t === "sub") as { limit?: number }).limit).toBeDefined() // the first window was read as asked
+    const grown = (lq as any).utils.setWindow({ offset: 0, limit: 5 })
+    if (grown !== true) await grown
+    expect(lq.toArray.map((r: any) => r.body)).toEqual(["B", "a", "ab", "b", "bb"])
+    t.close()
+  })
+
+  it("an eager collection with a function in its where is refused", async () => {
+    const t = transportFor(`/sync/${await seed(env.SYNC_DO, rows)}`)
+    const where = fn("eq", fn("upper", ref("body")), val("B"))
+    const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where }))
+    await expect(c.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
+    t.close()
+  })
 })
 
 describe("`like` matches text only", () => {
