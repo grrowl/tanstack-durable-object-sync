@@ -13,7 +13,7 @@ const fn = (name: string, ...args: Array<unknown>) => ({ type: "func", name, arg
 
 describe("IR -> SQL compiler (M6)", () => {
   it("compiles comparison operators with bound params", () => {
-    expect(compileWhere(fn("eq", ref("body"), val("x")))).toEqual({ sql: `"body" COLLATE BINARY = ?`, params: ["x"] })
+    expect(compileWhere(fn("eq", ref("body"), val("x")))).toEqual({ sql: `("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null'))`, params: ["x"] })
     expect(compileWhere(fn("gte", ref("n"), val(5)))).toEqual({ sql: `"n" COLLATE BINARY >= ?`, params: [5] })
     expect(compileWhere(fn("like", ref("body"), val("h%")))).toEqual({ sql: `("body" LIKE ? AND typeof("body") IN ('text', 'null'))`, params: ["h%"] })
   })
@@ -27,7 +27,7 @@ describe("IR -> SQL compiler (M6)", () => {
 
   it("compiles and/or/not with grouping", () => {
     const e = fn("and", fn("gt", ref("n"), val(5)), fn("not", fn("eq", ref("k"), val("z"))))
-    expect(compileWhere(e)).toEqual({ sql: `("n" COLLATE BINARY > ? AND (NOT "k" COLLATE BINARY = ?))`, params: [5, "z"] })
+    expect(compileWhere(e)).toEqual({ sql: `("n" COLLATE BINARY > ? AND (NOT ("k" COLLATE BINARY = ? AND typeof("k") IN ('text', 'null'))))`, params: [5, "z"] })
   })
 
   it("compiles `in` strings to one JSON parameter, whatever the list length", () => {
@@ -77,7 +77,7 @@ describe("IR -> SQL compiler (M6)", () => {
   it("the supported 'not equal' is not(eq(...)), which lowers correctly", () => {
     // The canonical not-equal a @tanstack/db client emits — both floors agree on it.
     expect(compileWhere(fn("not", fn("eq", ref("body"), val("x"))))).toEqual({
-      sql: `(NOT "body" COLLATE BINARY = ?)`,
+      sql: `(NOT ("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null')))`,
       params: ["x"],
     })
   })
@@ -99,7 +99,7 @@ describe("IR -> SQL compiler (M6)", () => {
       limit: 10,
       offset: 20,
     })
-    expect(q.sql).toBe(`SELECT * FROM "messages" WHERE "body" COLLATE BINARY = ? ORDER BY "created_at" COLLATE BINARY DESC NULLS FIRST, "id" COLLATE BINARY ASC LIMIT ? OFFSET ?`)
+    expect(q.sql).toBe(`SELECT * FROM "messages" WHERE ("body" COLLATE BINARY = ? AND typeof("body") IN ('text', 'null')) ORDER BY "created_at" COLLATE BINARY DESC NULLS FIRST, "id" COLLATE BINARY ASC LIMIT ? OFFSET ?`)
     expect(q.params).toEqual(["x", 10, 20])
   })
 

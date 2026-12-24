@@ -155,7 +155,7 @@ describe("on these shapes the compiler accepts no statement SQLite rejects for a
       { label: "not^k empty in", cases: k(93, 100, (i) => nest(i, fn("in", ref("body"), val([])))) },
       { label: "not^k in of three kinds", cases: k(90, 97, (i) => nest(i, fn("in", ref("n"), val(["a", 1, 1.5])))) },
       // Cause A: a subquery anywhere in the `where` adds a level to all of it.
-      { label: "and(in, not^k eq)", cases: k(93, 100, (i) => fn("and", inS, nest(i, eqc("body", "x")))) },
+      { label: "and(in, not^k eq)", cases: k(90, 100, (i) => fn("and", inS, nest(i, eqc("body", "x")))) },
       { label: "or(eq × k, in)", cases: k(93, 100, (i) => fn("or", ...range(1, i).map((j) => eqc("body", `k${j}`)), inS)) },
       { label: "and(in mixed, isNull, or of k eq)", cases: k(92, 99, (i) => fn("and", inMixed, isNull("n"), orEq(i))) },
       // Cause B: a MULTI-INDEX OR plan rebuilds the other conjuncts deeper.

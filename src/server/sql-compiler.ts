@@ -2,9 +2,9 @@
 // `where` plus orderBy/limit/offset into a parameterised SELECT, so subset
 // shaping runs in SQLite rather than scanning every row in memory.
 //
-// Supported operator floor (D6): eq, gt, gte, lt, lte, like, in, and, or,
-// not. Anything outside it — ne, ilike, isNull, functional/nested-path
-// predicates — throws UnsupportedPredicateError. The caller rejects such a
+// Supported operator floor (D6): eq, gt, gte, lt, lte, like, in, isNull,
+// isUndefined, and, or, not. Anything outside it (ne, ilike, functional or
+// nested-path predicates) throws UnsupportedPredicateError. The caller rejects such a
 // subscription rather than silently falling back to a full scan (fail loud).
 //
 // The floor is exactly the set of operators that the SQL snapshot path and
@@ -131,6 +131,14 @@ function literal(node: unknown, params: Array<unknown>): string {
   return "?"
 }
 
+/** SQL that is true only for a stored value the evaluator can equate with `v`: one
+ *  of the same kind. SQLite converts by the column's affinity instead, so `1` would
+ *  match the text "1.0", and "5" the integer 5. NULL passes, so that a comparison
+ *  with it stays unknown, as in the evaluator, and `not` leaves it out too. */
+function sameKind(col: string, v: string | number): string {
+  return `typeof(${col}) IN (${typeof v === "string" ? "'text'" : "'integer', 'real'"}, 'null')`
+}
+
 /** Compiled SQL for one expression, with what the depth bound needs: its height
  *  in SQLite's expression tree (`exprSetHeight`: a leaf is 1, any other node 1 +
  *  its tallest child; `a OR b OR c` is parsed left-deep, so each further operand
@@ -150,11 +158,7 @@ interface Compiled {
  *  numbers bind one each, because JSON text does not carry every double exactly.
  *  One OR term per kind keeps the pk index (SQLite's MULTI-INDEX OR).
  *
- *  @tanstack/db's `in` compares by kind (a string never equals a number) where
- *  SQLite converts by column affinity (`1` would match the text "1.0" in a TEXT
- *  column, "5" the integer 5 in an INTEGER one), so each kind matches only
- *  stored values of that kind. Allowing `typeof … 'null'` keeps a NULL column
- *  NULL (unknown), as the evaluator does, so `not` leaves it out too.
+ *  Each kind matches only stored values of that kind (`sameKind`).
  *
  *  The evaluator compares a Date by its time value (`normalizeValue`),
  *  so a Date travels as that number. A value that can equal nothing a
@@ -172,8 +176,8 @@ function compileIn(col: string, list: Array<unknown>, params: Array<unknown>): C
     else if (Number.isSafeInteger(v)) ints.push(v as number)
     else if (typeof v === "number" && !Number.isNaN(v)) others.push(v)
   }
-  const textGuard = `typeof(${col}) IN ('text', 'null')`
-  const numberGuard = `typeof(${col}) IN ('integer', 'real', 'null')`
+  const textGuard = sameKind(col, "")
+  const numberGuard = sameKind(col, 0)
   // AND(col IN …, typeof(col) IN …): 1 + typeof's 3 = 4. A `json_each` term also
   // marks the `where` as holding a subquery (see `depthBound`).
   const terms: Array<Compiled> = []
@@ -252,13 +256,17 @@ function compileExpr(node: unknown, params: Array<unknown>, names: Set<string>):
       if (lit.value.includes("_")) {
         throw new UnsupportedPredicateError("'like' with the '_' wildcard is not supported for server-side filtering")
       }
-      // SQLite reads a number or bytes as text here; the evaluator gives false for
-      // them. NULL stays unknown, as in `compileIn`, whose height this has too.
+      // SQLite reads a number or bytes as text here; the evaluator gives false for them.
       const col = column(args[0], names)
-      return { sql: `(${col} LIKE ${literal(lit, params)} AND typeof(${col}) IN ('text', 'null'))`, height: 4 }
+      return { sql: `(${col} LIKE ${literal(lit, params)} AND ${sameKind(col, lit.value)})`, height: 4 }
     }
+    const col = column(args[0], names)
     // BINARY, or the comparison takes the collation the column declares.
-    return { sql: `${column(args[0], names)} COLLATE BINARY ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
+    const sql = `${col} COLLATE BINARY ${COMPARATORS[name]} ${literal(args[1], params)}`
+    const v = (args[1] as { value: string | number | null | undefined }).value
+    // `eq` only: `gt` and the like convert in the evaluator too (`5 > "3"`), so a guard
+    // would lose rows. docs/contract.md, "Not promised", has where the two differ.
+    return name === "eq" && v != null ? { sql: `(${sql} AND ${sameKind(col, v)})`, height: 4 } : { sql, height: 2 }
   }
   if (name === "and" || name === "or") {
     if (args.length === 0) throw new UnsupportedPredicateError(`'${name}' expects at least one argument`)

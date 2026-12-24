@@ -3,6 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { compileSubsetQuery } from "../src/server/sql-compiler.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import { testSchema, type TestApi } from "./test-worker.ts"
 
@@ -144,8 +145,8 @@ describe("on-demand: what the server refuses for its shape, the client filters",
   })
 
   it("a window whose next page is over a limit only with its cursor still grows", async () => {
-    // 96 conjuncts fit, and do not with the cursor's own.
-    const many = strings.slice(0, 96)
+    // 94 conjuncts fit, and do not with the cursor's own.
+    const many = strings.slice(0, 94)
     const opts = { direction: "asc", nulls: "last", stringSort: "lexical" } as const
     const build = (m: any) => (q: any) =>
       q.from({ m }).where(({ m }: any) => all(many.map((s) => not(eq(m.body, s))))).orderBy(({ m }: any) => m.body, opts).limit(2)
@@ -155,10 +156,13 @@ describe("on-demand: what the server refuses for its shape, the client filters",
     messages.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: opts } })
     const lq = createLiveQueryCollection(build(messages))
     await lq.preload()
-    expect((wire.find((f) => f.t === "sub") as { limit?: number }).limit).toBeDefined() // the first window was read as asked
+    expect((wire.find((f) => f.t === "sub") as { limit?: number }).limit).toEqual(expect.any(Number)) // the first window was read as asked
     const grown = (lq as any).utils.setWindow({ offset: 0, limit: 5 })
     if (grown !== true) await grown
     expect(lq.toArray.map((r: any) => r.body)).toEqual(["B", "a", "ab", "b", "bb"])
+    const pages = wire.filter((f) => f.t === "fetch") as Array<{ cursor?: unknown; limit?: unknown }>
+    expect(pages.length).toBeGreaterThan(0)
+    expect(pages.at(-1)!.cursor ?? null).toBeNull() // read without the cursor
     t.close()
   })
 
@@ -194,6 +198,63 @@ describe("`like` matches text only", () => {
       t.close()
     })
   }
+})
+
+describe("`eq` never matches a value of another kind", () => {
+  // SQLite converts by the column's affinity: 1 finds the text "1.0", "1" the number 1.
+  const DDL = "CREATE TABLE messages (id TEXT PRIMARY KEY, body TEXT, n INTEGER)"
+  const stored = [{ id: "one", body: "1.0", n: 1 }, { id: "two", body: "2", n: 2 }, { id: "none", body: null, n: null }]
+  const CASES: Array<[string, unknown, (m: any) => any, Array<string>]> = [
+    ["eq(text, 1)", fn("eq", ref("body"), val(1)), (m) => eq(m.body, 1), []],
+    ['eq(text, "1.0")', fn("eq", ref("body"), val("1.0")), (m) => eq(m.body, "1.0"), ["one"]],
+    ['eq(number, "1")', fn("eq", ref("n"), val("1")), (m) => eq(m.n, "1"), []],
+    ["eq(number, 1)", fn("eq", ref("n"), val(1)), (m) => eq(m.n, 1), ["one"]],
+    ["not(eq(text, 1))", fn("not", fn("eq", ref("body"), val(1))), (m) => not(eq(m.body, 1)), ["one", "two"]],
+    ['not(eq(number, "1"))', fn("not", fn("eq", ref("n"), val("1"))), (m) => not(eq(m.n, "1")), ["one", "two"]],
+    ["eq(text, null)", fn("eq", ref("body"), val(null)), (m) => eq(m.body, null), []],
+  ]
+  for (const syncMode of ["eager", "on-demand"] as const) {
+    for (const [name, where, build, ids] of CASES) {
+      it(`${syncMode} ${name}`, async () => {
+        const matches = compileSingleRowExpression(where as never) as (row: unknown) => boolean | null
+        expect(stored.filter((r) => matches(r) === true).map((r) => r.id)).toEqual(ids)
+        const room = await seed(env.SYNC_DO, [], DDL)
+        await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
+          for (const r of stored) s.storage.sql.exec("INSERT INTO messages(id, body, n) VALUES (?, ?, ?)", r.id, r.body, r.n)
+        })
+        const t = transportFor(`/sync/${room}`)
+        const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode, where: syncMode === "eager" ? where : undefined }))
+        if (syncMode === "eager") await c.preload()
+        else await createLiveQueryCollection((q) => q.from({ m: c }).where(({ m }) => build(m))).preload()
+        expect([...c.keys()].sort()).toEqual(ids) // what the server sent
+        t.close()
+      })
+    }
+  }
+
+  it("an eq on an indexed column still uses its index", async () => {
+    const room = await seed(env.SYNC_DO, [], DDL)
+    const plans = await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
+      const sql = s.storage.sql
+      sql.exec("CREATE INDEX by_body ON messages(body)")
+      sql.exec("CREATE INDEX by_n ON messages(n)")
+      const plan = (where: unknown): Array<unknown> => {
+        const q = compileSubsetQuery("messages", { pk: "id", where })
+        return sql.exec("EXPLAIN QUERY PLAN " + q.sql, ...(q.params as Array<string>)).toArray().map((r) => r.detail)
+      }
+      const eq = (col: string, v: unknown) => fn("eq", ref(col), val(v))
+      return [eq("id", "a"), eq("body", "a"), eq("n", 1), fn("and", eq("body", "a"), fn("gt", ref("n"), val(1))), fn("or", eq("id", "a"), eq("id", "b"))].map(plan)
+    })
+    const byId = "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)"
+    const byBody = "SEARCH messages USING INDEX by_body (body=?)"
+    expect(plans).toEqual([
+      [byId],
+      [byBody],
+      ["SEARCH messages USING INDEX by_n (n=?)"],
+      [byBody],
+      ["MULTI-INDEX OR", "INDEX 1", byId, "INDEX 2", byId, "USE TEMP B-TREE FOR ORDER BY"],
+    ])
+  })
 })
 
 describe("a comparison value SQLite reads in another way is left to the client", () => {
