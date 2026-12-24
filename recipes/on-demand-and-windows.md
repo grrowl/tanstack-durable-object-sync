@@ -80,9 +80,8 @@ its filter. The client applies ordering and limits over the rows it has loaded.
 ## Notes
 
 - A write can land outside every loaded subset, e.g. you insert a row in a
-  category that no open panel is showing. The write is still confirmed, and the
-  client retires its optimistic copy with a follow-up sync commit, so the row
-  does not stay unconfirmed.
+  category that no open panel is showing. The write is still confirmed. The row then
+  leaves the collection, and it is loaded when a query asks for it.
 - Under heavy change the loaded row count can grow past the visible window. A row
   that moves into the window is added and is not removed later. Keeping the
   loaded set as small as the window is a known limitation, and `examples/board`

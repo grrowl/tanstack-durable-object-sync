@@ -15,7 +15,7 @@ export class RoomDO extends SyncDurableObject<Env, Claims> {
       this.runSyncedWrite((sql) => {
         sql.exec(
           "INSERT OR IGNORE INTO messages(id, author, content, created_at) VALUES (?, ?, ?, ?)",
-          ulid(), "system", "welcome", Date.now(),
+          "welcome", "system", "Welcome to the room", Date.now(), // a fixed id, so a second run adds nothing
         )
       })
       return new Response("seeded")
@@ -41,6 +41,7 @@ Durable Object awake until it finishes.
 ```ts
 delete: {
   execute: ({ op, sql }) => sql.exec("DELETE FROM files WHERE id = ?", op.key),
+  // Add an authorize too, or everyone in the room can delete every file.
   afterCommit: async ({ op, env }) => { await env.BUCKET.delete(op.key) },
 },
 ```
@@ -59,7 +60,7 @@ interrupted run left behind.
   e.g. a webhook, an alarm, or a mutation.
 - A server write has no client to confirm to, so there is no transaction id, no
   receipt, and no duplicate check. Make writes idempotent, e.g. `INSERT OR
-  IGNORE` on the client-supplied key.
+  IGNORE` with an id you choose.
 
 ## See also
 

@@ -82,29 +82,37 @@ optimistic rollback) comes from TanStack DB for free.
   applies locally under the chosen id and the server confirms that same id, with
   no key reconciliation or id swap on commit.
 - **Bounded retention.** The change log stays light: compaction keeps only the
-  latest op per key, and changes are swept after a retention window (2 days by
+  latest op per key, and old changes are swept after a retention window (2 days by
   default, configurable). A client reconnecting from beyond that window gets a
   fresh snapshot instead of a delta. Bounded storage, no event-log explosion.
 
-See [ADR-0001](./docs/adr/0001-sync-architecture.md) for the full rationale,
-and [the build plan](./docs/adr/0001-sync-architecture.md#build-sequence) for
-the milestone sequence.
+[The contract](./docs/contract.md) lists everything this library promises, and what
+it does not. The [ADRs](./docs/adr/) are the history of how it got there.
 
 ---
 
 ## Quick start
 
-Three files: the Durable Object that owns the data, the Worker that fronts it
-and stamps trusted claims, and the browser. Here's the whole stack.
+You need `@tanstack/db` 1.x, which today means its release candidates:
+
+```sh
+npm install tanstack-durable-object-sync @tanstack/db @tanstack/react-db
+```
+
+There are three parts: the Durable Object that owns the data, the Worker that
+decides who may enter, and the browser. The example is a chat room. A member
+writes and deletes their own messages. The owner of the room may delete any
+message and clear the room.
 
 ### 1. Define your Durable Object
 
 ```ts
 import { defineSync, SyncDurableObject } from "tanstack-durable-object-sync"
 
-interface Claims { userId: string }
-interface Env { /* your bindings */ }
-interface Message { id: string; author: string; content: string; created_at: number }
+/** What the Worker has proven about the user. See step 2. */
+export interface Claims { userId: string; role: "owner" | "member" }
+export interface Env { SESSION_DO: DurableObjectNamespace<SessionDO> /* and your other bindings */ }
+export interface Message { id: string; author: string; content: string; created_at: number }
 
 // defineSync binds identity (Claims) and binding-env (Env) once and returns
 // three co-located helpers. They flow `user`/`env` into every handler ctx.
@@ -143,8 +151,15 @@ export const chatSchema = sync.schema({
           // afterCommit: async ({ op, env }) => { await env.BUCKET.delete(op.key) },
         },
         delete: {
+          // A delete carries op.key only, so look up whose message it is. With no
+          // authorize here, everyone in the room could delete every message.
+          authorize: ({ user, op, sql }) => {
+            const [message] = sql.exec<{ author: string }>("SELECT author FROM messages WHERE id = ?", op.key)
+            if (message && message.author !== user.userId && user.role !== "owner") {
+              throw new Error("only the author or the owner may delete a message")
+            }
+          },
           execute: ({ op, sql }) => {
-            // delete carries op.key only — no op.cols.
             sql.exec("DELETE FROM messages WHERE id = ?", op.key)
           },
         },
@@ -157,10 +172,15 @@ export const chatSchema = sync.schema({
   // inferred from the return. If you have commands you MUST declare them inline
   // here so Args/Result inference flows into the Api type.
   commands: {
-    clearRoom: sync.command()(({ sql }) => {
-      const before = Array.from(sql.exec("SELECT count(*) AS c FROM messages"))[0]!.c as number
-      sql.exec("DELETE FROM messages")
-      return { deleted: before }
+    clearRoom: sync.command()({
+      authorize: ({ user }) => {
+        if (user.role !== "owner") throw new Error("only the owner may clear the room")
+      },
+      execute: ({ sql }) => {
+        const before = sql.exec<{ c: number }>("SELECT count(*) AS c FROM messages").one().c
+        sql.exec("DELETE FROM messages")
+        return { deleted: before }
+      },
     }),
   },
 })
@@ -189,12 +209,19 @@ export class SessionDO extends SyncDurableObject<Env, Claims> {
     })
   }
 
-  // Read the Worker-forged claims header into the per-socket attachment.
-  protected parseAttachment(req: Request): Claims {
-    return JSON.parse(req.headers.get("x-claims") ?? "{}") as Claims
+  // The gate of this object, for every socket and every server render. What it
+  // returns is `user` in the handlers above. No claims means nobody checked this
+  // request, so refuse it. If you leave this method out, everyone gets in.
+  protected override parseAttachment(req: Request): Claims {
+    const claims = req.headers.get("x-claims")
+    if (!claims) throw new Error("this request did not come through enterRoom")
+    return JSON.parse(claims) as Claims
   }
 }
 ```
+
+A mutation or a command with no `authorize` is open to everyone who can connect. A
+thrown message is shown to the client, so write it for the user.
 
 > [!IMPORTANT]
 > **Schema & migrations.** You own the table — create it with anything (raw
@@ -236,29 +263,85 @@ export class SessionDO extends SyncDurableObject<Env, Claims> {
 > needs a `WHEN` that ends it. Over another host base it is off unless you call
 > `this.sync.configure({ recursiveTriggers: true })`.
 
-### 2. Route the upgrade from your Worker (the trust boundary)
+### 2. Decide who may enter, in your Worker (the trust boundary)
 
-This Worker fronts every `/sync/<sessionId>` WebSocket upgrade: match the path,
-authenticate, then forge the claims header and hand off to the right DO.
+Everyone who is connected to a Durable Object can read all of its synced tables. So
+the question to answer before you connect anyone is: may this user read this whole
+room? Answer it in one function, and use that function for the WebSocket and for
+server rendering (step 4). Then neither path can forget the check.
 
 ```ts
+// enter-room.ts
+import type { Claims, Env } from "./session-do"
+
+/** Who is asking, and may they enter this room? Returns the room's object, and the
+ *  request with claims the object can trust. Throws a `Response` if they may not. */
+export async function enterRoom(req: Request, env: Env, roomId: string) {
+  const user = await authenticate(req) // your auth: a session cookie or a token
+  if (!user) throw new Response("sign in first", { status: 401 })
+  const role = await roleInRoom(env, user.id, roomId) // your membership data
+  if (!role) throw new Response("not a member of this room", { status: 403 })
+
+  const claims: Claims = { userId: user.id, role }
+  const headers = new Headers(req.headers)
+  headers.set("x-claims", JSON.stringify(claims)) // replaces anything the client sent
+  return {
+    room: env.SESSION_DO.get(env.SESSION_DO.idFromName(roomId)),
+    request: new Request(req, { headers }),
+  }
+}
+```
+
+The Worker sends every `/sync/<roomId>` upgrade through it:
+
+```ts
+// worker.ts
+import { enterRoom } from "./enter-room"
+import type { Env } from "./session-do"
+export { SessionDO } from "./session-do"
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    // Only handle /sync/<sessionId> — the sessionId is the DO shard key.
-    const match = new URL(req.url).pathname.match(/^\/sync\/(.+)$/)
-    if (!match) return new Response("not found", { status: 404 })
-    const sessionId = match[1]!
-
-    // The trust boundary: authenticate here, then stamp claims the DO can trust.
-    const claims = await verifyToken(req) // your auth
-    if (!claims) return new Response("unauthorized", { status: 401 })
-    const headers = new Headers(req.headers)
-    headers.set("x-claims", JSON.stringify(claims)) // .set() overwrites any client-injected value
-
-    const id = env.SESSION_DO.idFromName(sessionId)
-    return env.SESSION_DO.get(id).fetch(new Request(req, { headers }))
+    const roomId = new URL(req.url).pathname.match(/^\/sync\/([\w-]+)$/)?.[1]
+    if (!roomId || req.headers.get("Upgrade") !== "websocket") return new Response("not found", { status: 404 })
+    try {
+      const { room, request } = await enterRoom(req, env, roomId)
+      return await room.fetch(request)
+    } catch (e) {
+      if (e instanceof Response) return deny()
+      throw e
+    }
   },
 } satisfies ExportedHandler<Env>
+
+/** Say no on an open socket. A browser cannot see the status of a refused upgrade, so
+ *  a 401 or 403 looks like a server that is down, and the client would try again.
+ *  A close code from 4000 to 4999 ends its transport at once. */
+function deny(): Response {
+  const { 0: client, 1: server } = new WebSocketPair()
+  server.accept()
+  server.close(4403, "denied")
+  return new Response(null, { status: 101, webSocket: client })
+}
+```
+
+If your auth is a cookie, also refuse an upgrade whose `Origin` header is not your own
+site. A browser lets any page open a WebSocket to your Worker and can send your
+user's cookie with it.
+
+The claims are read once, when the socket opens, and hold for as long as it stays open.
+When you remove a member or change a role, close that user's sockets from inside the
+Durable Object. Their client then ends and signs in again:
+
+```ts
+import { SYNC_TAG } from "tanstack-durable-object-sync"
+
+// A method of SessionDO. Your Worker calls it after it has changed the membership.
+removeUser(userId: string): void {
+  for (const ws of this.ctx.getWebSockets(SYNC_TAG)) {
+    if ((ws.deserializeAttachment() as Claims).userId === userId) ws.close(4403, "denied")
+  }
+}
 ```
 
 ### 3. Use it from the browser
@@ -270,28 +353,42 @@ import { doCollectionOptions, WebSocketTransport } from "tanstack-durable-object
 import { ulid } from "ulid"
 import type { Api } from "./session-do" // TYPE-ONLY — nothing server-side is bundled
 
-const transport = new WebSocketTransport<Api>({ url: `wss://${host}/sync/${sessionId}` })
+/** What one signed-in user needs for one room. */
+export function openRoom(roomId: string, onDenied: () => void) {
+  const transport = new WebSocketTransport<Api>({
+    url: `${location.origin.replace(/^http/, "ws")}/sync/${roomId}`,
+    onClosed: (code) => { if (code === 4403) onDenied() },
+  })
+  // Api-driven: the row type is inferred from the schema Api + table name, so
+  // there's no runtime schema value and no explicit Row generic. `m` is Message.
+  const messages = createCollection(
+    doCollectionOptions<Api, "messages">({ transport, table: "messages", getKey: (m) => m.id }),
+  )
+  return { transport, messages }
+}
 
-// Api-driven: the row type is inferred from the schema Api + table name, so
-// there's no runtime schema value and no explicit Row generic. `m` is Message.
-const messages = createCollection(
-  doCollectionOptions<Api, "messages">({ transport, table: "messages", getKey: (m) => m.id }),
-)
-
-function ChatRoom({ userId }: { userId: string }) {
-  const { data } = useLiveQuery((q) => q.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"))
+function ChatRoom({ room, userId }: { room: ReturnType<typeof openRoom>; userId: string }) {
+  const { data } = useLiveQuery((q) => q.from({ m: room.messages }).orderBy(({ m }) => m.created_at, "asc"))
   const send = (content: string) =>
-    // Optimistic; resolves once the server confirms on the single stream.
-    messages.insert({ id: ulid(), author: userId, content, created_at: Date.now() })
+    // Shows at once. The promise resolves when the server has confirmed the write, and
+    // rejects when it refused it. The row is then taken back.
+    room.messages.insert({ id: ulid(), author: userId, content, created_at: Date.now() }).when("settled")
   // Commands run over the transport (not the collection). `call` is a typed
   // Proxy — the name autocompletes and the result is checked against the Api.
-  const clear = () => transport.call.clearRoom() // Promise<{ deleted: number }>
+  const clear = () => room.transport.call.clearRoom() // Promise<{ deleted: number }>
   return <ChatView rows={data} onSend={send} onClear={clear} />
 }
 ```
 
-One `WebSocketTransport` per DO is shared by every collection on that DO
-(multiplexed over the single socket). Pass `where` to
+**One transport per user and room.** Call `openRoom` when a user enters a room. When the
+user signs out, or another user signs in, call `room.transport.close()`, drop the old
+`room`, and call `openRoom` again. The old collections still hold what the previous
+user could see. Give `<ChatRoom>` a React `key` made of the user id and the room id, so
+that it starts afresh. Without it, `useLiveQuery` throws when it gets another
+collection with the same id. Do not create a transport or a collection at the top of a
+module that a server also runs, because every request would share it.
+
+Every collection of the room shares that transport and its one socket. Pass `where` to
 `doCollectionOptions` (eager mode) to sync only a matching subset. Commands go through the
 same socket: `transport.call.<name>(args)` (typed sugar) or the low-level
 `transport.sendCall("clearRoom", undefined)` — both mint the txId for you and
@@ -341,8 +438,7 @@ says), or a `reconnectDelay` function that returns `null` ends the transport for
 good. Everything pending
 settles with an error, and so does every later read and write. `onClosed(code,
 reason)` tells you when it was not your own `close()`. Build a new transport, and
-new collections on it, to connect again. Do the same when the user changes: one
-transport belongs to one user and one Durable Object. Do not call `close()` from a
+new collections on it, to connect again. Do not call `close()` from a
 React effect cleanup, because Strict Mode runs effects twice in development.
 
 What your code sees:
@@ -353,6 +449,7 @@ What your code sees:
 | `ConnectionLostError` | A write was sent and its outcome is unknown: no receipt came in time, the object restarted while a command ran, or its storage was replaced. The write may still land. An absent row does not prove that it failed, and trying again makes a new write. |
 | `ReadRejectedError` | The server could not serve a read. `code` is `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`, `LIMIT` or `INTERNAL`. The detail is in the Durable Object's log. |
 | `TransportClosedError` | The transport has ended. `cause` holds the reason. |
+| any other `Error` | A read had no answer in time, or a write was never sent, because no connection could be opened. Such a write did not run. |
 
 A read error reaches you through the collection. If the first load of an eager
 collection fails, `preload()` rejects and its status is `error`. A failed
@@ -365,11 +462,11 @@ the same way, e.g. when your `getKey` throws for it. Nothing that arrived togeth
 with that row is applied. An error thrown by your own `subscribeChanges` callback
 ends the live feed too, because `@tanstack/db` passes it on, so catch errors there.
 
-**Tokens.** `open` runs for every connection, so refresh the token there. A 4403
-close means the server has denied this user, and a retry cannot help:
+**Auth tokens.** If your auth is a token and not a cookie, pass your own `open`. It
+runs for every connection, so refresh the token there:
 
 ```ts
-const openTransport = (onDenied: () => void) =>
+const openTransport = (url: string, onDenied: () => void) =>
   new WebSocketTransport<Api>({
     url,
     open: async (signal) => {
@@ -384,15 +481,11 @@ const openTransport = (onDenied: () => void) =>
         ws.addEventListener("error", () => reject(new Error("websocket error")))
       })
     },
-    // Sign in again, then build a new transport and new collections.
+    // The server denied this user, so a retry cannot help. Sign in again, then
+    // build a new transport and new collections.
     onClosed: (code) => { if (code === 4403) onDenied() },
   })
 ```
-
-A browser cannot see the HTTP status of a refused upgrade. A 401 or 403 answer
-looks like a server that is down, so it is retried until the reads and writes run
-out of time. To deny a user for good, accept the socket and close it with 4403
-([ADR-0016](./docs/adr/0016-reconnect-policy.md)).
 
 ### 4. Server rendering
 
@@ -425,17 +518,28 @@ export const latest = (q: InitialQueryBuilder) =>
 // Route loader or server handler
 import { DbClient } from "@tanstack/react-db"
 import { SsrSnapshotTransport } from "tanstack-durable-object-sync/client"
+import { enterRoom } from "./enter-room"
+import { latest } from "./messages"
 
-const stub = env.SESSION_DO.get(env.SESSION_DO.idFromName(sessionId))
-// `request` holds the claims your Worker stamped, as for the WebSocket upgrade.
-const transport = new SsrSnapshotTransport<Api>({ read: (req) => stub.readSyncSnapshot(req, request) })
-const db = new DbClient({ transport })
-await db.preloadLiveQuery({ query: latest })
-return { dbState: db.dehydrate() }
+export async function loadRoom(req: Request, env: Env, roomId: string) {
+  // The same check as for the WebSocket. For a stranger it throws a 401 or 403 Response.
+  const { room, request } = await enterRoom(req, env, roomId)
+  const transport = new SsrSnapshotTransport<Api>({ read: (r) => room.readSyncSnapshot(r, request) })
+  const db = new DbClient({ transport })
+  await db.preloadLiveQuery({ query: latest })
+  return { dbState: db.dehydrate() }
+}
 ```
 
-In the page, hydrate that state and use the same query. In the browser the client
-holds the `WebSocketTransport`:
+The page now holds rows that this user may see, so do not store it in a cache that
+other users share.
+
+In the page, hydrate that state and use the same query. In the browser, make one
+`DbClient` with one `WebSocketTransport` per user and room, as in step 3:
+
+```ts
+const db = new DbClient({ transport: new WebSocketTransport<Api>({ url }) })
+```
 
 ```tsx
 <DbProvider client={db}>
@@ -475,22 +579,22 @@ the `ReadRejectedError` the browser would get, and so does one with no answer
 within `timeoutMs` (default 10 000).
 
 > [!WARNING]
-> A limited on-demand query ordered by text with the default sort (this
-> includes `orderBy(id)`: the primary key is TEXT) makes `@tanstack/db` ask for **every matching row** after the first page. In a
-> render those rows are read, held and dehydrated into the HTML. Top 10 of
-> 100 000 matching rows read 100 010 rows and dehydrated 100 000. With
-> `stringSort: "lexical"` (see the note on text ordering below) the same render
-> read 11 rows and dehydrated 10, with or without an index. Lexical order does
-> not help in two other cases. When the first page ends on a NULL in the order column, for any type and any sort, `@tanstack/db` also
-> asks for every matching row; NULLs sort first by default in both directions, so
-> `orderBy(dueDate).limit(10)` over ten or more NULL `dueDate` rows reads them
-> all. And the rows that tie with the last row of the page are read whole.
-> ADR-0011 has the details.
+> A limited on-demand query can put **every matching row** in the page, not only the
+> ones it shows. `@tanstack/db` asks for all of them in two cases:
+>
+> - The query is ordered by text with the default sort. This includes `orderBy(id)`,
+>   because the primary key is text. Ask for `stringSort: "lexical"` (see the note on
+>   text ordering below), and a top 10 puts 10 rows in the page.
+> - The order column has an index, and the first page ends on a NULL. NULLs sort first
+>   by default in both directions, so `orderBy(dueDate).limit(10)` reads everything
+>   when ten or more rows have no `dueDate`.
+>
+> With an index, the rows that tie with the last row of the page are also read, all of
+> them.
 
-`readSyncSnapshot` is callable by any worker holding the DO binding, and its
-required `request` argument runs through `parseAttachment` — **one auth gate
-for both the socket and the read path**, so a tenant check in `parseAttachment`
-can't be bypassed by SSR.
+Any Worker that has the Durable Object binding can call `readSyncSnapshot`. Its
+`request` goes through `parseAttachment`, as the request of a WebSocket does, so a
+render that did not go through `enterRoom` is refused.
 
 ---
 
@@ -522,8 +626,10 @@ browser-verified.
 > Using on-demand with `orderBy` + `limit`? Add a **range index** on the order
 > column (`collection.createIndex((r) => r.field, { indexType: BTreeIndex })`) —
 > without it the window can't page lazily: growing it re-requests the whole
-> window from the start instead of fetching only the next page. See
-> `examples/board`.
+> window from the start instead of fetching only the next page. For a text column
+> the index must name the same order as the query, or it is not used:
+> `options: { compareOptions: { direction: "asc", nulls: "first", stringSort: "lexical" } }`.
+> See `examples/board`.
 
 > [!NOTE]
 > Ordering a limited query by a **text** column? The server sorts text by bytes,
@@ -541,7 +647,7 @@ browser-verified.
 > ```
 >
 > One rare difference remains, for characters outside the Basic Multilingual
-> Plane. See ADR-0023.
+> Plane, such as emoji.
 
 > [!NOTE]
 > The server can only sort by, and filter on, a column of the table. When an
@@ -553,7 +659,7 @@ browser-verified.
 > `orderBy` or a `where`. Two costs follow. A server render ships every one of
 > those rows in the page. And when the whole collection was loaded this way, it stays loaded and
 > live for as long as any other query on that collection is mounted, because
-> that one subscription now covers them all. See ADR-0023.
+> that one subscription now covers them all.
 
 ---
 
@@ -590,7 +696,8 @@ import { Syncable } from "tanstack-durable-object-sync" // or ".../server/mixin"
 class FeedAgent extends Syncable<Env, Claims>()(Agent<Env, State>) {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env) // host constructor first
-    // Auth hook for the sync upgrade (same contract as parseAttachment):
+    // The gate for every sync socket and server render. Throw when the claims are
+    // missing. Without this hook everyone gets in.
     this.sync.configure({ parseAttachment: (req) => readClaims(req) })
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql) // you create the tables…
@@ -604,11 +711,11 @@ The sync API lives behind one facade, `this.sync` (`registerSync`,
 `runSyncedWrite`, `drainAndBroadcast`, `parseAttachment`, `configure`,
 `registry`), so the only public names the mixin adds to your class are `sync`,
 `readSyncSnapshot` (the SSR read — public so DO RPC can reach it), and the four
-WebSocket/`fetch` handlers. tddc's
-sockets carry a reserved tag and a plain attachment, and it claims only the
-`/_sync` path (configurable) — everything else is delegated to your host base, so
-the two protocols never cross. No framework is added to tddc's dependency graph;
-you supply `Base`.
+WebSocket/`fetch` handlers. Sync
+sockets carry a reserved tag and a plain attachment, and the mixin claims only
+upgrades whose path ends in `/_sync` (configurable) — everything else is delegated to
+your host base, so the two protocols never cross. No framework is added to this
+library's dependency graph; you supply `Base`.
 
 Cohosting has a few conventions — reach `this.ctx.storage.sql` (not `this.sql`),
 keep `__pk` out of your claims, opt in to three DO-global side effects, sync only
@@ -624,52 +731,52 @@ show. The conventions, what's verified and how, and the full
 
 ## Known limitations
 
-- **Large integers in DO SQLite:** workerd `SqlStorage` cannot bind JS `bigint`,
-  and INTEGER values above `Number.MAX_SAFE_INTEGER` round on read before
-  syncing. For exact values, store decimal strings in TEXT columns and convert
-  at the application edge ([workerd#4195](https://github.com/cloudflare/workerd/issues/4195),
+These are the things [the contract](./docs/contract.md) does not promise.
+
+- **Integers above 2^53.** A Durable Object's SQLite rounds them on read, before they
+  are synced, and cannot store a JS `bigint`. Keep exact values as decimal strings in a
+  TEXT column ([workerd#4195](https://github.com/cloudflare/workerd/issues/4195),
   [issue #10](https://github.com/grrowl/tanstack-durable-object-sync/issues/10)).
-- **A `txId` works like a password inside one Durable Object.** The server
-  remembers every mutation and command by its `txId` alone. A connection that
-  presents another connection's `txId` receives that connection's stored reply,
-  including a command's result. A connection that uses a `txId` first makes the
-  owner's later write with the same `txId` answer `committed` without running.
-  The built-in clients use random UUIDs, and the server never sends a `txId` to
-  another connection, so an attacker would need a leaked or guessed id and a
-  connection to the same Durable Object. Do not pass a predictable `id` to
-  `createTransaction` or `transport.sendMut`, and do not show client error
-  messages (some contain the `txId`) to other users. If commands return secrets,
-  do not put users who distrust each other in one Durable Object (ADR-0012 D4).
-  An id you supply must be at most 256 bytes: a longer `txId` is rejected with
-  `LIMIT_EXCEEDED` (ADR-0012).
-- **`like` patterns over 50 bytes:** SQLite in a Durable Object accepts a LIKE
-  pattern of at most 50 bytes (`SQLITE_LIMIT_LIKE_PATTERN_LENGTH`, set by workerd;
-  Cloudflare's Durable Objects limits page lists it). A longer pattern is refused,
-  so a search box that builds `%term%` stops matching at 49 ASCII characters, or
-  about 17 CJK characters. The query then fails with `UNSUPPORTED_QUERY`.
-- **A column the table does not have:** a `where` or `orderBy` that names a
-  column the table does not have is refused with `UNSUPPORTED_QUERY`, and the server logs
-  the name. Two names that used to
-  return rows are refused too: a name in another letter case than the declared
-  one (`BODY` for `body`), and `rowid`.
-- **A nested field in a query** (`eq(m.title.length, 3)`, or an `orderBy` on one)
-  loads every row the rest of the `where` matches, and the whole collection when
-  nothing else is left (see the note on ordering above). This is for on-demand
-  queries. An eager collection's own `where` on a nested field is still refused
-  and its first load fails. A frame built by hand that sends one to the
-  server is refused.
+- **Changes that `ALTER TABLE` makes to existing rows** are not sent. Touch the rows with
+  a synced update after it (see the migration note in step 1).
+- **Transactions across Durable Objects.** A transaction writes to one object.
+- **Read rules per row.** Reads are authorized for the whole object, at the WebSocket
+  upgrade and at each server render. Use more objects for finer rules.
+- **Ids chosen by the server.** The client chooses the id, so that the optimistic row and
+  the confirmed row are the same row.
+- **Text order by locale on the server.** It sorts text by bytes. See the note on
+  text ordering above.
+- **Updates of single columns.** A changed row is sent whole.
+- **Protection of a `txId` from someone who already holds it.** Every write has a random
+  id, its `txId`, and the server never sends it to anyone else. A person who has it, and
+  is connected to the same object, can read the stored result of that write, or make a
+  later write with that id do nothing. So do not choose predictable ids for
+  `createTransaction` or `transport.sendMut`, and do not show client error messages to
+  other users, because some contain the id.
+
+### Queries and values that are refused
+
+A read that the server cannot serve fails with `ReadRejectedError`. It never looks like
+an empty result. These are the cases to know:
+
+- A `where` or `orderBy` on a column that the table does not have. The name must have the
+  same letter case as in the table, and `rowid` is refused too.
+- A `like` pattern over 50 bytes, which is a limit of SQLite in a Durable Object. A search
+  box that builds `%term%` can take 48 ASCII characters, or 16 Chinese characters.
+- An eager collection's own `where` on a nested field, such as `m.title.length`. In an
+  on-demand query it works, but loads more rows (see the note above).
+
+A `txId` you supply may be at most 256 bytes. A longer one is rejected with
+`LIMIT_EXCEEDED`.
 
 ---
 
 ## Non-goals
 
-- **Multi-DO transactions.** A transaction touches collections in one DO.
-- **Server-assigned primary keys.** Optimism requires id parity.
-- **Per-row read authorization.** Reads are gated at the WebSocket upgrade
-  (per DO). Shard into more DOs for finer read isolation.
-- **Server-side joins / IVM.** The DO stores and emits; the client composes.
-- **An event log.** The change log is a *state-convergence* log, compacted to
-  latest-op-per-key. It is not an audit trail.
+- **Server-side joins and live query computation.** The object stores and sends rows. The
+  client combines them.
+- **An event log.** The change log keeps the latest state of each changed row, and only for
+  a while. It is not an audit trail.
 
 ---
 
