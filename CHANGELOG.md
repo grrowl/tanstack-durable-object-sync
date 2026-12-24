@@ -14,9 +14,11 @@ Before 1.0, the public API changed between 0.x releases.
 
 - **`@tanstack/db` 1.x only**, which today means its release candidates. On an older
   version, stay on 0.8.x.
-- **Deploy the Durable Object and the browser bundle together.** Every socket begins with
-  a hello, and it refuses a mixed pair. A page that still runs the old bundle must be
-  reloaded.
+- **Deploy the Durable Object and the browser bundle together, and have open pages
+  reloaded.** Every socket now begins with a hello, and an old peer does not know it. The
+  object disconnects its old sockets when it wakes. A tab that still runs the old bundle
+  can then show stale data, or stay loading, until it is reloaded. Neither an old client
+  nor a new client on an old server gets an error that names the version.
 - **`close()` is final.** Build a new transport and new collections to connect again, also
   after the server denied the user with a 4000 to 4999 close.
 - **The cursor API is gone:** `appliedCursor`, `hasPosition`, `seedCursor()`, `awaitSeq()`
@@ -24,6 +26,9 @@ Before 1.0, the public API changed between 0.x releases.
 - **A refused read is an error**, no longer an empty result. Handle `ReadRejectedError`
   where you load data.
 - **The `codec` option is gone.** The wire is always MessagePack.
+- **Read "Breaking" below if you** wrote your own `Transport` or `SubHandler`, render on the
+  server, set `timeoutMs`, pass a `where` to an eager collection, use `like` over a host with
+  its own base class, or index a `COLLATE NOCASE` column.
 
 ### Breaking
 
@@ -37,14 +42,15 @@ Before 1.0, the public API changed between 0.x releases.
   `{ t: "hello", v: 1 }` and wait for the answer.
 - **A read the server cannot serve fails with `ReadRejectedError`.** Its `code` is
   `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`, `LIMIT` or `INTERNAL`. Such a read used to look
-  like a query with no rows, or never ended. An empty result now always means that no rows
+  like a query with no rows, or never ended. An empty result now means that no rows
   match. `readSyncSnapshot` resolves with `{ error: code }`, where it used to throw, so check
   for it if you call it yourself.
 - **Every read and write has one time limit, and `timeoutMs` defaults to 10 seconds.** It was
   5 seconds, and the first load of a collection could wait for ever. The limit counts from
   the moment the read or write was asked for, retries included. Raise it for a large
   eager collection, or use `syncMode: "on-demand"`. Reads of a server render have the same
-  limit.
+  limit. The catch-up of a live collection after a drop is the exception: its limit counts
+  only the time with a connection open.
 - **A transport that ended stays ended.** After `close()`, a 4000 to 4999 close or a
   `reconnectDelay` that returned `null`, `connect()` and later reads and writes reject with
   `TransportClosedError`. They used to revive it. A 4000 to 4999 close ends the transport
