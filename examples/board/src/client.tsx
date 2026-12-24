@@ -44,12 +44,13 @@ const PAGE = 50
 function Board({ total }: { total: number }): JSX.Element {
   const [firehose, setFirehose] = useState(false)
   const [error, setError] = useState("")
+  const [pagesWhenAsked, setPagesWhenAsked] = useState(0)
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // Window grows via setWindow -> cursor loadSubset (scroll-back). No .limit():
   // the hook owns the window. The table is already seeded before this mounts
   // (see boot()), so the initial bounded snapshot has data to return.
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading, isLoadingError, isSyncError } = useLiveInfiniteQuery(
+  const { data, fetchNextPage, pages, hasNextPage, isFetchingNextPage, isLoading, isLoadingError, isSyncError } = useLiveInfiniteQuery(
     (q) => q.from({ t: tasks }).orderBy(({ t }) => t.updated_at, "desc"),
     { pageSize: PAGE },
   )
@@ -62,10 +63,19 @@ function Board({ total }: { total: number }): JSX.Element {
     return () => clearInterval(id)
   }, [firehose])
 
+  // After a failed page the list can stop taking changes until its window moves
+  // again. `fetchNextPage()` does not reject, so the sign is that no page was added.
+  // Say so, and offer it again.
+  const loadOlder = (): void => {
+    void fetchNextPage()
+    setPagesWhenAsked(pages.length)
+  }
+  const olderFailed = pagesWhenAsked === pages.length && hasNextPage && !isFetchingNextPage && !isLoading
+
   const onScroll = (): void => {
     const el = scrollRef.current
     if (!el || isFetchingNextPage || !hasNextPage) return
-    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) fetchNextPage()
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) loadOlder()
   }
 
   // Every write is optimistic. If it fails, the change is taken back, so say why.
@@ -104,7 +114,7 @@ function Board({ total }: { total: number }): JSX.Element {
         <button data-testid="add" onClick={add} style={{ padding: "4px 12px", borderRadius: 6 }}>
           + task
         </button>
-        <button data-testid="more" onClick={() => fetchNextPage()} disabled={!hasNextPage || isFetchingNextPage} style={{ padding: "4px 12px", borderRadius: 6 }}>
+        <button data-testid="more" onClick={loadOlder} disabled={!hasNextPage || isFetchingNextPage} style={{ padding: "4px 12px", borderRadius: 6 }}>
           load older
         </button>
         <span data-testid="hasnext" style={{ color: "#aaa" }}>{hasNextPage ? "more" : "end"}</span>
@@ -139,6 +149,11 @@ function Board({ total }: { total: number }): JSX.Element {
         )}
       </div>
       {isSyncError && <p role="alert">Some tasks could not be loaded or updated. The list may be out of date.</p>}
+      {olderFailed && (
+        <p role="alert">
+          Could not load older tasks. The list may be out of date. <button data-testid="retry" onClick={loadOlder}>load older</button>
+        </p>
+      )}
       {error && <p role="alert">{error}</p>}
       <p style={{ color: "#999", fontSize: 12 }}>
         scroll to load older pages (cursor fetch){hasNextPage ? "" : " · end"}
