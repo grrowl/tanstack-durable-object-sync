@@ -48,7 +48,7 @@ function TodoRows({ openOnly }: { openOnly: boolean }) {
   const todos = useDbClient().collection(todosCollection)
   // Config-object form: the derived query identity is the structured IR, so
   // flipping `openOnly` swaps in a new live query rather than reusing rows.
-  const { data } = useLiveSuspenseQuery({
+  const { data, health } = useLiveSuspenseQuery({
     query: (q) => {
       const base = q.from({ t: todosCollection })
       const scoped = openOnly ? base.where(({ t }) => eq(t.done, 0)) : base
@@ -56,8 +56,13 @@ function TodoRows({ openOnly }: { openOnly: boolean }) {
     },
   })
 
+  // The page brought this query's rows, not the collection's. When the browser's own
+  // load fails they are gone, and the hook returns no rows rather than throw.
+  if (health?.status === "error") return <p role="alert">Could not load the todos. Reload the page to try again.</p>
+
   return (
     <>
+      {health?.hasErrors && <p role="alert">Live updates have stopped, so these todos may be out of date. Reload the page.</p>}
       <p style={{ color: "#666" }}>
         rows: <b data-testid="ssr-row-count">{data.length}</b>
       </p>

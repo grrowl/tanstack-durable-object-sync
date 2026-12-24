@@ -74,10 +74,15 @@ function App(): JSX.Element {
   const rooms = useSync("rooms")
   const inbox = useSync("inbox")
 
-  const { data: msgs } = useLiveQuery((qb) => qb.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"))
-  const { data: notes } = useLiveQuery((qb) => qb.from({ n: notifications }).orderBy(({ n }) => n.created_at, "asc"))
+  // Two objects, two connections: each query reports its own errors, and one can
+  // fail while the other goes on.
+  const room = useLiveQuery((qb) => qb.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc"))
+  const mine = useLiveQuery((qb) => qb.from({ n: notifications }).orderBy(({ n }) => n.created_at, "asc"))
+  const msgs = room.data
+  const notes = mine.data
 
   const [text, setText] = useState("")
+  const [commandFailed, setCommandFailed] = useState("")
 
   // The DO never joins/aggregates (ADR-0001) — a cross-DO view is assembled
   // HERE, client-side, by merging two live queries (one per DO) into a single
@@ -113,15 +118,19 @@ function App(): JSX.Element {
   }
 
   // Commands — one per DO, reached through that DO's transport. clearRoom takes
-  // no args (zero-arg call); both return a count on `committed`.
-  const clearRoom = async (): Promise<void> => {
-    const { deleted } = await rooms.call.clearRoom()
-    console.log(`cleared ${deleted} message(s)`)
+  // no args (zero-arg call); both return a count on `committed`, and reject when
+  // that DO cannot be reached or says no.
+  const run = async (command: () => Promise<string>): Promise<void> => {
+    setCommandFailed("")
+    try {
+      console.log(await command())
+    } catch (e) {
+      setCommandFailed(`The command failed: ${(e as Error).message}`)
+    }
   }
-  const markAllRead = async (): Promise<void> => {
-    const { marked } = await inbox.call.markAllRead()
-    console.log(`marked ${marked} notification(s) read`)
-  }
+  const clearRoom = (): Promise<void> => run(async () => `cleared ${(await rooms.call.clearRoom()).deleted} message(s)`)
+  const markAllRead = (): Promise<void> =>
+    run(async () => `marked ${(await inbox.call.markAllRead()).marked} notification(s) read`)
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "2rem auto", padding: "0 1rem" }}>
@@ -142,7 +151,7 @@ function App(): JSX.Element {
         >
           inbox.markAllRead()
         </button>
-        <button type="button" onClick={notify} style={btn}>
+        <button type="button" onClick={notify} disabled={mine.isLoadingError} style={btn}>
           notify me
         </button>
       </div>
@@ -157,7 +166,10 @@ function App(): JSX.Element {
           background: "#fafafa",
         }}
       >
-        {feed.length === 0 ? (
+        {room.isLoadingError && <p role="alert">Could not load the room. Reload the page to try again.</p>}
+        {mine.isLoadingError && <p role="alert">Could not load your inbox. Reload the page to try again.</p>}
+        {(room.isLoading || mine.isLoading) && <p style={{ color: "#999" }}>Loading…</p>}
+        {feed.length === 0 && room.isReady && mine.isReady ? (
           <p style={{ color: "#999" }}>Empty — post a message or hit “notify me”.</p>
         ) : (
           feed.map((e) => (
@@ -167,6 +179,10 @@ function App(): JSX.Element {
           ))
         )}
       </div>
+
+      {room.isSyncError && <p role="alert">Live updates from the room have stopped. Reload the page.</p>}
+      {mine.isSyncError && <p role="alert">Live updates from your inbox have stopped. Reload the page.</p>}
+      {commandFailed && <p role="alert">{commandFailed}</p>}
 
       <form
         onSubmit={(e) => {
@@ -181,7 +197,8 @@ function App(): JSX.Element {
           placeholder="message the room…"
           style={{ flex: 1, padding: 8, borderRadius: 6, border: "1px solid #ccc" }}
         />
-        <button type="submit" style={{ padding: "8px 16px", borderRadius: 6 }}>
+        {/* A collection whose first load failed takes no writes. */}
+        <button type="submit" disabled={room.isLoadingError} style={{ padding: "8px 16px", borderRadius: 6 }}>
           post
         </button>
       </form>
