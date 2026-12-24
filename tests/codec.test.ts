@@ -92,6 +92,9 @@ describe("tagged value codec", () => {
   it("throws loudly on unsupported types", () => {
     expect(() => encode(() => 1)).toThrow(/cannot encode/)
     expect(() => encode(Symbol("x"))).toThrow(/cannot encode/)
+    // The same rule as the frame codec: a command's result is stored with this
+    // one before it is sent with that one.
+    for (const v of [new Map(), new Date(NaN), 2n ** 64n]) expect(() => encode({ v })).toThrow(/cannot encode/)
   })
 
   it("decode never writes to an object that existed before the call", () => {

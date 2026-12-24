@@ -522,7 +522,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           if (base) await base.call(this, ws, message)
           return
         }
-        // "ping"/"pong" are handled by the auto-response and never arrive here.
+        // Every frame is binary. A text message is the app's own, such as a "ping"
+        // that no auto-response is set to answer.
+        if (typeof message === "string") return
 
         // Reject oversize frames before decode (ADR-0012): mirrors the
         // undecodable-frame stance — drop + log, no reply, no crash.
@@ -534,7 +536,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // never reaches this handler at all — the client transport's pre-send
         // guard (same limit, MutationRejectedError "FRAME_TOO_LARGE") is the
         // reliable rejection surface; this drop is defense in depth.
-        const byteLen = typeof message === "string" ? message.length : message.byteLength
+        const byteLen = message.byteLength
         if (byteLen > this.maxFrameBytes) {
           console.error(`oversize frame dropped (${byteLen} bytes > maxFrameBytes ${this.maxFrameBytes})`)
           return
@@ -1316,7 +1318,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        *  fix is column projection (issue #28). */
       #send(ws: WebSocket, frame: ServerFrame): void {
         const encoded = this.#codec.encode(frame)
-        const bytes = typeof encoded === "string" ? encoded.length : encoded.byteLength
+        const bytes = encoded.byteLength
         if (bytes > WARN_OUTBOUND_FRAME_BYTES) {
           // Resolve the sub's collection only on the warn path (linear scan
           // over this socket's subs — never on the hot path).

@@ -54,7 +54,7 @@ function makeFake(): Fake {
       for (const l of listeners.get(type) ?? []) l(ev)
     },
     ws: {
-      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer | string) as ClientFrame),
+      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []
@@ -289,7 +289,7 @@ function dropReceiptFor(real: WebSocketLike, txId: string): Wrapped {
       real.addEventListener("message", (ev) => {
         if (!wrapped.swallowedReceipt) {
           try {
-            const f = codec.decode(ev.data as ArrayBuffer | string) as ServerFrame
+            const f = codec.decode(ev.data as ArrayBuffer) as ServerFrame
             if ((f.t === "committed" || f.t === "rejected") && f.txId === txId) {
               wrapped.swallowedReceipt = true
               return // swallow: the client never sees this receipt

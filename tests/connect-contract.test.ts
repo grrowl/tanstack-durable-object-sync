@@ -54,7 +54,7 @@ function makeFake(): Fake {
       for (const l of listeners.get(type) ?? []) l(ev)
     },
     ws: {
-      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer | string) as ClientFrame),
+      send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
       close: () => {},
       addEventListener: (type, l) => {
         const arr = listeners.get(type) ?? []

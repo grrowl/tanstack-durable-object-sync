@@ -1,13 +1,10 @@
-// Frame codec (ADR-0001 D1): binary MessagePack on the wire by default, with a
-// JSON codec for debugging / human-readable transports.
+// Frame codec (ADR-0001 D1): every frame on the wire is binary MessagePack.
 //
-// Two codecs. Both refuse the same values at encode (assertEncodable):
-//   - binary: @msgpack/msgpack. Natively preserves the wire-relevant value
-//     types — number incl. NaN/±Infinity, Uint8Array (bin), Date (timestamp
-//     extension), and bigint (useBigInt64). `undefined` arrives as null and -0
-//     as 0. Compact and fast.
-//   - json:   the M1 tagged value codec (./codec.ts), so JSON debugging keeps
-//     full fidelity for Date/bigint/etc. that bare JSON would lose.
+// It natively preserves the wire-relevant value types: number incl.
+// NaN/±Infinity, Uint8Array (bin), Date (timestamp extension), and bigint
+// (useBigInt64). `undefined` arrives as null and -0 as 0. Values at rest use the
+// tagged value codec (./codec.ts), which refuses the same values
+// (assertEncodable).
 //
 // NOTE (deferred micro-opt): ADR-0001 D1 mentions an explicit 1-byte type tag.
 // We use MessagePack's short string `t` discriminator instead; a numeric tag
@@ -15,26 +12,15 @@
 // measured rather than assumed. Flagged here rather than silently dropped.
 
 import { decode as mpDecode, encode as mpEncode, ExtensionCodec } from "@msgpack/msgpack"
-import { assertEncodable, decode as valueDecode, encode as valueEncode } from "./codec.ts"
+import { assertEncodable } from "./codec.ts"
 import type { ClientFrame, ServerFrame } from "./frames.ts"
 
 export type Frame = ClientFrame | ServerFrame
 
-/** What a transport may hand `decode` (workerd delivers binary as ArrayBuffer). */
-export type WireIn = ArrayBuffer | Uint8Array | string
-/** What `encode` emits — bytes for binary, string for JSON. */
-export type WireOut = Uint8Array | string
-
 export interface FrameCodec {
-  readonly binary: boolean
-  encode(frame: Frame): WireOut
-  decode(data: WireIn): Frame
-}
-
-function toBytes(d: WireIn): Uint8Array {
-  if (d instanceof Uint8Array) return d
-  if (d instanceof ArrayBuffer) return new Uint8Array(d)
-  return new TextEncoder().encode(d)
+  encode(frame: Frame): Uint8Array
+  /** workerd and a browser socket both deliver binary as ArrayBuffer. */
+  decode(data: ArrayBuffer | Uint8Array): Frame
 }
 
 // workerd's SqlStorage returns BLOB columns as bare ArrayBuffer. @msgpack/msgpack
@@ -55,27 +41,14 @@ extensionCodec.register({
 
 const MSGPACK_OPTS = { useBigInt64: true, extensionCodec } as const
 
-const binaryCodec: FrameCodec = {
-  binary: true,
+const codec: FrameCodec = {
   encode: (frame) => {
     assertEncodable(frame)
     return mpEncode(frame, MSGPACK_OPTS)
   },
-  decode: (data) => mpDecode(toBytes(data), MSGPACK_OPTS) as Frame,
+  decode: (data) => mpDecode(data, MSGPACK_OPTS) as Frame,
 }
 
-const jsonCodec: FrameCodec = {
-  binary: false,
-  encode: (frame) => valueEncode(frame),
-  decode: (data) =>
-    valueDecode(typeof data === "string" ? data : new TextDecoder().decode(toBytes(data))) as Frame,
-}
-
-export interface FrameCodecOptions {
-  /** Binary MessagePack (default) vs JSON (human-readable, for debugging). */
-  binary?: boolean
-}
-
-export function createFrameCodec(opts: FrameCodecOptions = {}): FrameCodec {
-  return opts.binary === false ? jsonCodec : binaryCodec
+export function createFrameCodec(): FrameCodec {
+  return codec
 }

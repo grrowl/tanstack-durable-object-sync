@@ -20,7 +20,6 @@ import {
   WebSocketTransport,
   type WebSocketLike,
 } from "../src/client/transport.ts";
-import { createFrameCodec } from "../src/wire/frame-codec.ts";
 import type { TestApi } from "./test-worker.ts";
 
 function makeTransport(
@@ -277,50 +276,6 @@ describe("oversize client mutation frames (ADR-0018)", () => {
 
     // ...and rolls back on the local rejection — no 5s timeout window.
     expect(messages.get("huge")).toBeUndefined();
-    t.close();
-  });
-
-  it("measures string-codec frames in UTF-8 bytes, not UTF-16 code units", async () => {
-    // The JSON debug codec emits a string; WebSocket sends strings as UTF-8.
-    // Measuring `.length` (code units) would undercount non-ASCII payloads and
-    // let them slip past the guard only to die at the edge cap (codex review).
-    const fake: WebSocketLike = {
-      send: () => {},
-      close: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    };
-    const t = new WebSocketTransport({
-      url: "https://example.com/unused",
-      open: () => fake,
-      codec: createFrameCodec({ binary: false }),
-      timeoutMs: 500,
-    });
-    await t.connect();
-    // "€" is 1 UTF-16 code unit but 3 UTF-8 bytes: 400k of them keep the
-    // frame's code-unit length (~400k) under the 1 MiB cap while its byte
-    // size (~1.2M) is over it.
-    let err: unknown;
-    try {
-      await t.sendMut({
-        t: "mut",
-        txId: "fl-utf8-tx",
-        collection: "messages",
-        ops: [
-          {
-            type: "insert",
-            key: "u",
-            cols: { id: "u", body: "€".repeat(400_000) },
-          },
-        ],
-      });
-    } catch (e) {
-      err = e;
-    }
-    // Code-unit measurement would send the frame and die on the 500ms timeout
-    // with a generic Error instead.
-    expect(err).toBeInstanceOf(MutationRejectedError);
-    expect((err as MutationRejectedError).code).toBe("FRAME_TOO_LARGE");
     t.close();
   });
 

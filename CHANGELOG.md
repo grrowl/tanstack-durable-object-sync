@@ -10,6 +10,10 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Changed
 
+- **BREAKING: the wire is always MessagePack.** The `codec` option of
+  `WebSocketTransport` and the JSON frame codec are gone. The server never read
+  JSON frames, so a transport with that option could not sync. A text message
+  is never a frame: both sides ignore it.
 - **BREAKING: `@tanstack/db` 1.x only.** The peer range is `>=1.0.0-rc.1`, which
   includes the 1.0 release candidates. Apps on `@tanstack/db` 0.8 to 0.15 stay
   on 0.8.x of this package. A collection whose first load failed recovers

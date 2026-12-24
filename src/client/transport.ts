@@ -14,7 +14,7 @@
 // The socket opener is injectable: the browser default is `new WebSocket(url)`;
 // other runtimes (and tests) provide an already-connected socket.
 
-import { createFrameCodec, type FrameCodec, type WireOut } from "../wire/frame-codec.ts"
+import { createFrameCodec } from "../wire/frame-codec.ts"
 import { type ClientFrame, POSITION, type RowOp, type ServerFrame } from "../wire/frames.ts"
 
 /** Minimal structural socket — satisfied by both browser WebSocket and a
@@ -190,7 +190,6 @@ export interface TransportOptions {
    *  discards and closes the socket if `open()` ever resolves), but a
    *  never-resolving handshake then leaks; custom openers SHOULD honour it. */
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
-  codec?: FrameCodec
   /** Confirmation/await timeout in ms. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
@@ -219,7 +218,7 @@ interface TxWaiter {
   timer: ReturnType<typeof setTimeout>
   /** The encoded frame, retained so an unexpected close can replay it through the
    *  server's dedup table on reconnect (issue #39 / ADR-0021). */
-  frame: WireOut
+  frame: Uint8Array
   /** True once an unexpected close has swapped this waiter's generic-timeout timer
    *  for the bounded ConnectionLostError timer and marked it for replay-on-reconnect. */
   parked: boolean
@@ -251,7 +250,7 @@ export class WebSocketTransport<Api = unknown> {
   declare readonly __api?: Api
   private ws: WebSocketLike | null = null
   private connectPromise: Promise<void> | null = null
-  private readonly codec: FrameCodec
+  private readonly codec = createFrameCodec()
   private readonly timeoutMs: number
   private readonly open: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
   /** The in-flight handshake's abort controller, so close() can tear down a
@@ -309,7 +308,6 @@ export class WebSocketTransport<Api = unknown> {
   private closeEpoch = 0
 
   constructor(opts: TransportOptions) {
-    this.codec = opts.codec ?? createFrameCodec()
     this.timeoutMs = opts.timeoutMs ?? 5000
     this.reconnectDelay =
       typeof opts.reconnectDelay === "function" ? opts.reconnectDelay : defaultReconnectDelay(opts.reconnectDelay ?? 250)
@@ -452,7 +450,7 @@ export class WebSocketTransport<Api = unknown> {
       try {
         ;(ws as { binaryType?: string }).binaryType = "arraybuffer"
       } catch {
-        /* some socket impls don't expose binaryType; codec handles AB/Uint8Array */
+        /* some socket impls don't expose binaryType */
       }
       ws.addEventListener("message", (ev) => {
         // Only the CURRENT socket speaks for the STREAM. An abandoned socket
@@ -816,10 +814,7 @@ export class WebSocketTransport<Api = unknown> {
     // optimistic overlay rolls back promptly. Encode once; the bytes are
     // reused for the actual send.
     const encoded = this.codec.encode(frame)
-    // A string frame (the JSON debug codec) goes over the wire as UTF-8 —
-    // measure bytes, not UTF-16 code units, or non-ASCII payloads undercount
-    // and slip past the guard only to die at the edge cap (codex review).
-    const bytes = typeof encoded === "string" ? new TextEncoder().encode(encoded).byteLength : encoded.byteLength
+    const bytes = encoded.byteLength
     if (bytes > MAX_FRAME_BYTES) {
       throw new MutationRejectedError(
         `frame too large (${bytes} bytes > the ${MAX_FRAME_BYTES}-byte inbound WebSocket edge cap)`,
@@ -860,7 +855,7 @@ export class WebSocketTransport<Api = unknown> {
     this.sendRaw(this.codec.encode(frame))
   }
 
-  private sendRaw(data: WireOut): void {
+  private sendRaw(data: Uint8Array): void {
     if (!this.ws) throw new Error("transport not connected")
     this.ws.send(data)
   }

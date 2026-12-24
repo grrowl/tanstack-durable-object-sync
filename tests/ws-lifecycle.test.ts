@@ -78,8 +78,7 @@ describe("SyncDurableObject WebSocket lifecycle (M2)", () => {
   it("a sub arriving on a socket closed mid-snapshot is a no-op, not an uncaught throw", async () => {
     const ws = await openWs("/sync/room-abrupt-close")
     const stub = env.SYNC_DO.get(env.SYNC_DO.idFromName("room-abrupt-close"))
-    const frame = createFrameCodec().encode({ t: "sub", subId: "s1", collection: "messages" })
-    const bytes = frame instanceof Uint8Array ? frame : new TextEncoder().encode(frame)
+    const bytes = createFrameCodec().encode({ t: "sub", subId: "s1", collection: "messages" })
 
     await runInDurableObject(stub, async (instance, state) => {
       const [serverWs] = state.getWebSockets()
