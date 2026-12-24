@@ -289,6 +289,8 @@ describe("a paged list: left mid-scroll, then back with a colliding create", () 
 describe("a mounted top two keeps the object's first two", () => {
   const sort = { direction: "asc", nulls: "first", stringSort: "lexical" } as const
   const cases: Record<string, Array<string>> = {
+    // The rows are ordered by the key itself here, so the change of key moves the row out.
+    "a row in it gets another key": ["UPDATE messages SET id='z' WHERE id='m00'"],
     "a row in it changes its place": ["UPDATE messages SET body='99' WHERE id='m00'"],
     "a row in it is replaced": ["INSERT OR REPLACE INTO messages(id,body) VALUES('m00','99')"],
     "a row outside it is added, then one in it is deleted": ["INSERT INTO messages(id,body) VALUES('new','99')", "DELETE FROM messages WHERE id='m00'"],
@@ -296,13 +298,14 @@ describe("a mounted top two keeps the object's first two", () => {
   for (const [name, statements] of Object.entries(cases)) {
     for (const offline of [false, true]) {
       it(`${name}${offline ? " while the client is away" : ""}`, async () => {
+        const by = name.includes("key") ? "id" : "body"
         const r = room("top-two")
         await seed(r, ["01", "02", "03", "04", "05", "06"])
         const gate: Gate = { hold: false, queue: [] }
         const t = transportFor(r, { gate })
         const source = onDemand(t)
-        source.createIndex((m) => m.body, { indexType: BTreeIndex, options: { compareOptions: sort } })
-        const top = createLiveQueryCollection((q) => q.from({ m: source }).orderBy(({ m }) => m.body, sort).limit(2))
+        source.createIndex((m) => m[by], { indexType: BTreeIndex, options: { compareOptions: sort } })
+        const top = createLiveQueryCollection((q) => q.from({ m: source }).orderBy(({ m }) => m[by], sort).limit(2))
         await top.preload()
         expect(bodies(top)).toEqual(["01", "02"])
 
@@ -317,6 +320,7 @@ describe("a mounted top two keeps the object's first two", () => {
         await waitFor(() => bodies(top).join() === "02,03")
         await sleep(100)
         expect(bodies(top)).toEqual(["02", "03"])
+        expect(source.has("m00")).toBe(name.includes("changes its place") || name.includes("replaced"))
         expect(top.health.hasErrors).toBe(false)
         t.close()
       })
