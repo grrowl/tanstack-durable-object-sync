@@ -16,9 +16,14 @@ import { Syncable } from "tanstack-durable-object-sync" // or ".../server/mixin"
 class FeedAgent extends Syncable<Env, Claims>()(Agent<Env, State>) {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env) // host constructor first
-    // The gate for every sync socket and server render. Throw when the claims are
-    // missing. Without this hook everyone gets in.
-    this.sync.configure({ parseAttachment: (req) => readClaims(req) })
+    this.sync.configure({
+      // The gate for every sync socket and server render. Throw when the claims are
+      // missing. Without this hook everyone gets in.
+      parseAttachment: (req) => readClaims(req),
+      // Without it, a row that INSERT OR REPLACE takes away stays on your clients. It
+      // also lets the host's own triggers run themselves (see below).
+      recursiveTriggers: true,
+    })
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql) // you create the tables…
       this.sync.registerSync(feedSchema) // …then register (ADR-0007)
@@ -60,9 +65,10 @@ library's dependency graph; you supply `Base`.
     and changes your host's own `LIKE` queries. (Without it a query that uses
     `like` is refused with `UNSUPPORTED_QUERY`.)
   - `recursiveTriggers`: `PRAGMA recursive_triggers = ON` is connection-wide and
-    lets your host's own triggers fire themselves. (Sync needs it to see the row
-    `INSERT OR REPLACE` takes away. Leave it off only if no synced table is
-    written that way.)
+    lets your host's own triggers fire themselves. (Without it SQLite does not tell
+    the change log about a row that `INSERT OR REPLACE`, `UPDATE OR REPLACE` or a
+    `UNIQUE … ON CONFLICT REPLACE` column takes away. Clients keep showing that row,
+    with no error. Leave it off only if no synced table is written that way.)
 - **Never register a host-owned table as a synced collection.** CDC triggers
   install only on the tables you register, so a host's own tables
   (`cf_agents_*`, Think's `assistant_*`) stay untouched by default. But nothing
