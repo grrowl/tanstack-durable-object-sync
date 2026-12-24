@@ -396,15 +396,23 @@ export function doCollectionOptions(opts: {
        *  comes after it. */
       const loadPage = async (w: Watch, o: LoadSubsetOptions, reader?: AbortSignal): Promise<void> => {
         const askedAt = Date.now()
-        const signal = reader ? AbortSignal.any([reader, w.retired.signal]) : w.retired.signal
-        await w.accepted
-        if (signal.aborted) return
-        const page = await transport.fetch(
-          { t: "fetch", fetchId: `${table}#fetch#${++subSeq}`, collection: table, where: o.where, cursor: o.cursor, orderBy: o.orderBy, limit: o.limit },
-          { askedAt, patient: o.subscription && showing.has(o.subscription), signal },
-        )
-        if (signal.aborted) return
-        await holdRows(page, w)
+        // Two listeners and not `AbortSignal.any`, which Safari has only since 17.4.
+        const owners = [w.retired.signal, reader]
+        const over = new AbortController()
+        const end = (): void => over.abort()
+        for (const owner of owners) owner?.aborted ? end() : owner?.addEventListener("abort", end)
+        try {
+          await w.accepted
+          if (over.signal.aborted) return
+          const page = await transport.fetch(
+            { t: "fetch", fetchId: `${table}#fetch#${++subSeq}`, collection: table, where: o.where, cursor: o.cursor, orderBy: o.orderBy, limit: o.limit },
+            { askedAt, patient: o.subscription && showing.has(o.subscription), signal: over.signal },
+          )
+          if (over.signal.aborted) return
+          await holdRows(page, w)
+        } finally {
+          for (const owner of owners) owner?.removeEventListener("abort", end) // `w` outlives its pages
+        }
       }
 
       // Every row of this run is held by one of its watches, so nothing else may be
