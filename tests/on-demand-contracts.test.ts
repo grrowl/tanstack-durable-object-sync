@@ -761,6 +761,18 @@ describe("codex diff review: pinned fixes", () => {
     expect(h.rows.has("late")).toBe(false)
   })
 
+  it("a cursor page cannot reinstall rows after a reset retired its covering watch", async () => {
+    const h = harness([{ id: "late", body: "x" }])
+    const watch = { where: eqBody("x"), limit: 1 }
+    await h.res.loadSubset(watch)
+    const page = h.res.loadSubset({ ...watch, cursor: { whereFrom: eqBody("x") } })
+    await sleep(0) // the page is asked for
+    h.handlers.get(h.subs[0]!)!.onReset!()
+    h.releaseFetch()
+    await page
+    expect(h.rows.has("late")).toBe(false)
+  })
+
   it("one owner's abort does not cancel a covered fetch another owner shares", async () => {
     const h = harness([{ id: "cold", body: "x" }])
     await h.res.loadSubset({ where: eqBody("x"), limit: 1 }) // the watch
