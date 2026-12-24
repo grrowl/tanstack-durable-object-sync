@@ -10,8 +10,8 @@
 //     by a static `where`) up front. A `where` also preflights writes.
 //   - 'on-demand': sync nothing up front; the collection calls loadSubset as
 //     live queries mount, and unloadSubset when they unmount (ADR-0023). Each
-//     request loads exactly the rows it asks for: identical requests share one
-//     load; a request an existing server subscription already keeps live is a
+//     request loads exactly the rows it asks for: identical requests with no
+//     limit share one load; a request an existing server subscription already keeps live is a
 //     one-shot fetch; any other opens its own subscription. A released
 //     subscription takes the rows only it held with it. Ordering/limit are
 //     applied client-side by IVM over the loaded rows. A write that lands outside
@@ -27,7 +27,7 @@ import {
 import { encode as codecEncode } from "../wire/codec.ts"
 import { columnRefProblem } from "../wire/column-ref.ts"
 import type { MutOp, RowOp } from "../wire/frames.ts"
-import { MAX_CURSOR, type SubHandler, type Transport } from "./transport.ts"
+import type { RowChange, SubHandler, Transport } from "./transport.ts"
 
 let subSeq = 0
 
@@ -64,8 +64,9 @@ interface PendingMutationLike {
 type CommitReceipt = true | Promise<void>
 
 interface SyncParams {
-  collection: { get: (key: string) => unknown }
-  begin: () => void
+  /** `snapshot`: the transaction's writes replace every synced row at its commit,
+   *  and core loads every live demand again. */
+  begin: (options?: { snapshot?: boolean }) => void
   write: (message: { type: RowOp; value?: unknown; key?: string }) => void
   commit: (signal?: AbortSignal) => CommitReceipt
   markReady: () => void
@@ -73,36 +74,6 @@ interface SyncParams {
    *  with it; after, the rows stay and `health.hasErrors` is true. The app
    *  starts a new run with `reload()`. */
   fail: (error: unknown) => void
-  truncate: () => void
-}
-
-/** The opaque payload that rides TanStack's dehydrated state (ADR-0011 D3).
- *  Shape is ours; `v` gates forward evolution loudly. `where` fingerprints the
- *  eager filter the rows were dehydrated under: a cursor is only a sound
- *  resume point FOR THAT FILTER (catch-up emits changed keys only — an
- *  unchanged out-of-filter hydrated row would never be reconciled away). */
-export interface DoSyncMeta {
-  v: 1
-  cursor: string
-  where?: string
-}
-
-function parseSyncMeta(meta: unknown): DoSyncMeta {
-  const m = meta as Partial<DoSyncMeta> | null
-  if (m == null || m.v !== 1 || typeof m.cursor !== "string" || (m.where !== undefined && typeof m.where !== "string")) {
-    throw new Error(`unrecognized sync meta (expected {v:1, cursor, where?}): ${JSON.stringify(meta)}`)
-  }
-  // Malformed throws; NEGATIVE is rejected too (codex review): seedCursor
-  // ignores it but `since:"-1"` would reach the server, which answers a
-  // full snapshot the on-demand catch-up handler discards — no terminal, the
-  // transient sub never tears down, and stale hydrated rows survive forever.
-  const cursor = BigInt(m.cursor)
-  if (cursor < 0n) throw new Error(`negative sync-meta cursor: ${m.cursor}`)
-  // The server answers a `since` only in its plain form, and drops any other
-  // with no reply (ADR-0012 amendment 2026-11-17): pass the plain form on, and
-  // refuse a cursor past the largest it accepts like one that does not parse.
-  if (cursor > MAX_CURSOR) throw new Error(`sync-meta cursor past the largest position: ${m.cursor}`)
-  return { v: 1, cursor: String(cursor), ...(m.where === undefined ? {} : { where: m.where }) }
 }
 
 /** Subset of @tanstack/db's LoadSubsetOptions we consume. */
@@ -111,7 +82,7 @@ interface LoadSubsetOptions {
   orderBy?: unknown
   limit?: number
   offset?: number
-  cursor?: { whereFrom: unknown; whereCurrent: unknown; lastKey?: unknown }
+  cursor?: { whereFrom: unknown; whereCurrent: unknown }
   signal?: AbortSignal
 }
 
@@ -211,114 +182,37 @@ export function doCollectionOptions(opts: {
   const syncMode = opts.syncMode ?? "eager"
   const matches = compilePredicate(where)
 
-  // SSR hydration's resume point (ADR-0011 D3). Set by importSyncMeta — which
-  // upstream calls AFTER applying the dehydrated rows as synced upserts, and
-  // possibly BEFORE sync() ever runs (lazy collections). Consumed exactly once
-  // at sync start and cleared in cleanup: after a collection GC the rows are
-  // wiped, so a retained cursor would resume over an empty store and silently
-  // lose everything below it.
-  let hydratedCursor: string | null = null
-
-  // Settlement gate for the syncMeta claim (codex review): the transport's
-  // cursor advances at commit BOUNDARIES, but a commit's SyncAppliedReceipt
-  // may settle later (application queued behind a persisting user
-  // transaction). Exporting the boundary cursor in that window would dehydrate
-  // pre-boundary rows under meta claiming the boundary — a resume that skips
-  // the gap forever. While any receipt is unsettled, exportSyncMeta claims the
-  // last fully-settled position instead (under-claiming is always safe: MIN
-  // semantics, idempotent replay).
-  let pendingReceipts = 0
-  let settledCursor = "0"
-
-  // Set by the first sync run: a later run replaces one. `reload()` starts such
-  // a run and keeps the rows of the run it replaces (ADR-0028 D3).
-  let hasRun = false
+  // The rows held are a whole snapshot of this eager collection: its own, or one a
+  // server render took. With such rows it is ready when it starts, so if the
+  // browser's own first load fails, they stay on the page with an error in
+  // `health`. This is all that crosses from a render besides rows: no position.
+  let complete = false
 
   const sync = (params: SyncParams): SyncConfigResult => {
-    const { collection, begin, write, commit, truncate } = params
-    const restarted = hasRun
-    hasRun = true
-    const { markReady } = params
-    const consumeHydratedCursor = (): string | null => {
-      const hc = hydratedCursor
-      hydratedCursor = null
-      return hc
-    }
-    // Presence in SYNCED data — the combined view (collection.get) includes
-    // optimistic overlays, which sync writes must never be steered by: a key
-    // under an optimistic delete still exists synced (insert would throw), and
-    // an optimistic-only insert does not (update would not upsert the synced
-    // store the hydration correction targets). `_state.syncedData` is the same
-    // seam upstream's DbClient hydration itself writes through.
-    const syncedData = (): Map<string, unknown> | null =>
-      (collection as { _state?: { syncedData?: Map<string, unknown> } })._state?.syncedData ?? null
-    const syncedHas = (key: string): boolean => {
-      const sd = syncedData()
-      return sd ? sd.has(key) : collection.get(key) !== undefined
-    }
-    let open = false
-    const ensureBegin = (): void => {
-      if (!open) {
-        begin()
-        open = true
+    const { begin, write, commit, markReady } = params
+    /** One sync transaction, whole or not at all. */
+    const transact = (writes: () => void, options?: { snapshot: true }): CommitReceipt => {
+      begin(options)
+      try {
+        writes()
+      } catch (e) {
+        void commit(AbortSignal.abort())
+        throw e
       }
+      return commit()
     }
-    /** Book a commit's receipt against the settlement gate (see
-     *  pendingReceipts). Returns the ORIGINAL receipt so callers still await
-     *  and propagate rejection; the passive branch also keeps a fire-and-
-     *  forget flush from surfacing as an unhandled rejection. */
-    const track = (receipt: CommitReceipt): CommitReceipt => {
-      const r = receipt as { then?: (a: () => void, b: () => void) => unknown }
-      if (r != null && typeof r.then === "function") {
-        pendingReceipts++
-        const settle = (): void => {
-          pendingReceipts--
-          // Everything booked has applied: the transport's position is a
-          // sound claim again from here.
-          if (pendingReceipts === 0) settledCursor = transport.appliedCursor
-        }
-        void r.then(settle, settle)
-      } else if (pendingReceipts === 0) {
-        settledCursor = transport.appliedCursor
-      }
-      return receipt
-    }
-    /** Commit the open transaction; the receipt settles when rows are visible
-     *  (`true` = already are). The loadSubset contract chains on it. */
-    const flush = (): CommitReceipt => {
-      if (!open) return true
-      open = false
-      return track(commit())
-    }
-    /** Run `onApplied` once `receipt` says the rows are visible; a REJECTED
-     *  receipt (the application was aborted) is a failure, not
-     *  success — it must not resolve a subset load or readiness (codex
-     *  review). Thenable-sniffed — anything non-promise (incl. `true`, and
-     *  bare harness mocks returning void) means "already applied". */
-    const afterApplied = (receipt: CommitReceipt, onApplied: () => void, onFail: (e: unknown) => void): void => {
-      const r = receipt as { then?: (a: () => void, b: (e: unknown) => void) => unknown }
-      if (r != null && typeof r.then === "function") void r.then(onApplied, onFail)
-      else onApplied()
-    }
-    const writeDelta = (op: RowOp, key: string, cols: Record<string, unknown> | undefined): void => {
-      ensureBegin()
-      if (op === "delete") write({ type: "delete", key })
-      // A catch-up emits the LATEST op per changed key, so a key deleted-
-      // and-reinserted while we were away arrives as "insert" for a key we
-      // still HOLD — TanStack's sync write throws DuplicateKeySyncError on
-      // that unless values deep-equal. Apply a held-key insert as the
-      // upsert it semantically is (update upserts; move-in, ADR-0002 C4).
-      else if (op === "insert" && syncedHas(key)) write({ type: "update", value: cols })
-      else write({ type: op, value: cols })
-    }
+    // Rows are whole, so an `update` is an upsert (`rowUpdateMode: "full"`). An
+    // `insert` would throw for a key core holds, also one it has queued behind a
+    // local write that is still in flight.
+    const upsert = (row: unknown): void => write({ type: "update", value: row })
 
     if (syncMode === "on-demand") {
       // --- Watches, acquisitions and holds (ADR-0023) --------------------------
       // A WATCH is one live server sub: it keeps a predicate (`where`) live, i.e.
       // every delta for a row it matches arrives on it. An ACQUISITION is one
-      // `loadSubset` request, identified by its where/orderBy/limit: identical
-      // requests share one; a request that an accepted watch already covers is
-      // answered by a one-shot fetch and PINS that watch; any other opens its own
+      // `loadSubset` request: identical requests with no limit share one; a request
+      // that an accepted watch already covers is answered by a one-shot fetch and
+      // PINS that watch; any other opens its own
       // watch, whose snapshot is shaped by the request. HOLDS record which
       // watches keep each row live. Every sub on the socket gets a frame for
       // every changed key (ADR-0002 C4): the row if it matches, else a synthetic
@@ -336,15 +230,14 @@ export function doCollectionOptions(opts: {
          *  whose conjuncts include all of them. */
         conjunctKeys: Array<string>
         pins: number
-        /** Reached its first snap-end: the DO accepted it. */
+        /** Its first snapshot arrived: the DO accepted it. */
         bootstrapped: boolean
         /** Opened with no limit: once bootstrapped it holds every row of its `where`. */
         whole: boolean
-        /** Settles at its first snap-end, or when it is retired; rejects with the
+        /** Settles at its first snapshot, or when it is retired; rejects with the
          *  error that ended it before that. */
         accepted: Promise<void>
         accept: () => void
-        gen: number
         rows: Set<string>
       }
       interface Acquisition {
@@ -353,25 +246,20 @@ export function doCollectionOptions(opts: {
         ready: Promise<void>
         watch: Watch | null
         released: boolean
-        gen: number
         /** Resolve the load without rows: a truncate or a release overtook it. */
         settle: () => void
         /** Reject the load and evict it, so fresh demand tries again. */
         fail: (e: unknown) => void
       }
-      // Bumped by every truncate: acquisitions and watches from before it no
-      // longer share or cover, so upstream's truncate replay really reloads
-      // every demand.
-      let gen = 0
       let alive = true // false after cleanup: late async work installs nothing
       const watches = new Set<Watch>()
-      const acquisitions = new Map<string, Acquisition>() // current generation, by request key
+      const acquisitions = new Map<string, Acquisition>() // by request key
       // Loads not yet released, oldest first, by the options object core loaded
       // and releases with. One object can load again before it released a load
       // that failed or was truncated.
       const outstanding = new WeakMap<object, Array<Acquisition>>()
       const holders = new Map<string, Set<Watch>>()
-      const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null, o.limit ?? null])
+      const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null])
 
       const hold = (key: string, w: Watch): void => {
         let hs = holders.get(key)
@@ -389,20 +277,44 @@ export function doCollectionOptions(opts: {
         holders.delete(key)
         return true
       }
-      /** Drop every hold `w` has; delete the rows no other watch holds —
-       *  unconditionally: a row may still be only an insert in the open sync
-       *  transaction, or in a commit core has queued, and so not yet synced
-       *  (a delete of an absent key is a no-op, as for any synthetic delete). */
+      /** Run `onApplied` once `receipt` says the rows are visible. */
+      const afterApplied = (receipt: CommitReceipt, onApplied: () => void, onFail: (e: unknown) => void): void => {
+        if (receipt instanceof Promise) void receipt.then(onApplied, onFail)
+        else onApplied()
+      }
+      /** Write whole rows that `w` keeps live. */
+      const holdRows = (rows: Array<unknown>, w: Watch): CommitReceipt =>
+        transact(() => {
+          for (const row of rows) {
+            upsert(row)
+            hold(getKey(row), w)
+          }
+        })
+      /** Drop every row, also the ones core has queued: an empty snapshot. */
+      const dropRows = (): CommitReceipt => transact(() => {}, { snapshot: true })
+      /** Drop every hold `w` has, and the rows no other watch holds. */
       const dropHolds = (w: Watch): void => {
-        for (const key of w.rows) {
-          const hs = holders.get(key)
-          hs?.delete(w)
-          if (hs && hs.size > 0) continue
-          holders.delete(key)
-          ensureBegin()
-          write({ type: "delete", key })
-        }
-        w.rows.clear()
+        const gone = [...w.rows].filter((key) => unhold(key, w))
+        if (gone.length > 0) transact(() => gone.forEach((key) => write({ type: "delete", key })))
+      }
+      // The changes of one broadcast, from every watch that heard it. One commit, so
+      // a row that moves from one watch to another is never seen gone.
+      let staged: Array<[Watch, Array<RowChange>]> = []
+      const applyStaged = (): void => {
+        if (staged.length === 0) return
+        const all = staged
+        staged = []
+        transact(() => {
+          for (const [w, changes] of all) {
+            if (!watches.has(w)) continue // released since
+            for (const { op, key, cols } of changes) {
+              if (op !== "delete") {
+                upsert(cols)
+                hold(key as string, w)
+              } else if (unhold(key as string, w)) write({ type: "delete", key: key as string })
+            }
+          }
+        })
       }
       const retireWatches = (): void => {
         for (const w of watches) {
@@ -420,7 +332,6 @@ export function doCollectionOptions(opts: {
         const pending = [...acquisitions.values()]
         acquisitions.clear()
         pending.forEach(settle)
-        if (catchupId !== null) transport.unsubscribe(catchupId)
       }
       /** A live feed ended with an error, so nothing keeps this collection's
        *  rows right any more: the run ends, and its pending loads with it. */
@@ -429,152 +340,74 @@ export function doCollectionOptions(opts: {
         endRun((a) => a.fail(e))
         params.fail(e)
       }
-      /** Truncate the whole collection and start a new generation. Every
-       *  current watch is retired at once — unsubscribed, so its trailing frames
-       *  find no handler even if core applies the truncate (and replays every
-       *  demand with fresh subs) only later, behind a persisting transaction;
-       *  and older acquisitions no longer share, cover or install pages. */
-      const truncateAll = (): CommitReceipt => {
+      /** What a watch held cannot be proven any more, and neither can the pages
+       *  attributed to it, which its own bounded snapshot would never restore. Only
+       *  core knows every demand, so drop every row and let core load them all
+       *  again. The watches are retired first, so their trailing frames find no
+       *  handler, and the loads in flight no longer share or install anything. */
+      const reloadAll = (): void => {
         retireWatches()
         const orphans = [...acquisitions.values()]
         acquisitions.clear()
-        gen++
-        flush()
-        begin()
-        truncate()
-        const receipt = track(commit())
+        for (const a of orphans) a.released = true
         // A retired watch's snapshot will never arrive: settle every load still
         // waiting on one, or it would stay pending forever. Resolve, not reject —
         // core would report a rejected load as the query's error, and its
-        // truncate replay reloads them all — but only once the truncate is
-        // applied (core's replay barrier exists from then on); a truncate that
-        // fails fails them.
+        // replay reloads them all — but only once the rows are gone (core's
+        // replay barrier exists from then on).
         afterApplied(
-          receipt,
+          dropRows(),
           () => orphans.forEach((a) => a.settle()),
           (e) => orphans.forEach((a) => a.fail(e)),
         )
-        return receipt
       }
       const unpin = (w: Watch): void => {
         if (--w.pins > 0 || !watches.delete(w)) return
         transport.unsubscribe(w.subId)
         dropHolds(w)
-        flush()
       }
       const conjunctKeys = (where: unknown): Array<string> => conjuncts(where).map((c) => codecEncode(c ?? null))
-      /** A watch of this generation that keeps every row of `where` live:
-       *  unfiltered, or every conjunct of its predicate is a conjunct of `where`
-       *  (so `where` implies it). Upstream's boundary-tie requests are
+      /** A watch that keeps every row of `where` live: unfiltered, or every
+       *  conjunct of its predicate is a conjunct of `where` (so `where` implies it). Upstream's boundary-tie requests are
        *  `and(subscriptionWhere, tie)`; a subscription `where` may itself be an
-       *  `and`. `pending` also admits a watch the DO has not accepted yet (the
-       *  caller waits for it). */
-      const findCover = (where: unknown, pending = false): Watch | null => {
+       *  `and`. The DO may not have accepted it yet: the caller waits for it. */
+      const findCover = (where: unknown): Watch | null => {
         let keys: Set<string> | null = null
         for (const w of watches) {
-          if (w.gen !== gen || !(w.bootstrapped || pending)) continue
           if (w.where == null) return w
           keys ??= new Set(conjunctKeys(where))
           if (w.conjunctKeys.every((k) => keys!.has(k))) return w
         }
         return null
       }
-      /** Write a fetched page insert-if-absent (ADR-0003: a key already synced
-       *  keeps its value; the watch streams its changes) and attribute every row
-       *  to the watch that keeps it live. Settles once the rows are visible.
-       *  Insert-if-absent holds inside the page too: a render reads a cursor
-       *  page's ties and next rows at two positions, so a row that moved past
-       *  the boundary between them is in both. The first copy (the earlier
-       *  read) wins; the hydration catch-up from the MIN cursor brings the
-       *  newer value (ADR-0011 amendment 2026-11-17). */
-      const installPage = async (rows: Array<unknown>, w: Watch | null): Promise<void> => {
-        ensureBegin()
-        const written = new Set<string>()
-        for (const r of rows) {
-          const key = getKey(r as Record<string, unknown>)
-          if (!syncedHas(key) && !written.has(key)) write({ type: "insert", value: r })
-          written.add(key)
-          if (w && w.gen === gen && watches.has(w)) hold(key, w)
-        }
-        const receipt = flush()
-        if (receipt !== true) await receipt
+      /** One page of rows that `w` keeps live, once the DO has accepted `w`. Installs
+       *  nothing when the load was cancelled or `w` retired meanwhile: nothing would
+       *  keep such rows live, or remove them. The rows win over the held ones: what
+       *  was queued for this socket came before the page, and what changes later
+       *  comes after it. */
+      const loadPage = async (w: Watch, o: LoadSubsetOptions, cancelled: () => boolean): Promise<void> => {
+        const askedAt = Date.now()
+        await w.accepted
+        if (cancelled() || !watches.has(w)) return
+        const page = await transport.fetch(
+          { t: "fetch", fetchId: `${table}#fetch#${++subSeq}`, collection: table, where: o.where, cursor: o.cursor, orderBy: o.orderBy, limit: o.limit },
+          askedAt,
+        )
+        if (cancelled() || !watches.has(w)) return
+        await holdRows(page, w)
       }
 
-      // Hydration catch-up (ADR-0011 D3): the dehydrated rows are the union of
-      // whatever subsets the server render loaded — per-subset resume is
-      // unsound (a subset the render didn't cover has no since to resume
-      // from, and overlapping predicates leave stale-delete holes). ONE
-      // transient unfiltered sub from the dehydrated cursor covers every
-      // changed key (always-emit ⇒ synthetic deletes included) in the
-      // render→hydrate window, then unsubscribes at ITS terminal — never at a
-      // broadcast boundary, which can precede its own frames. Semantic cost
-      // (documented): rows outside any loaded subset that changed in the
-      // window land in the collection.
-      //
-      // With NO resume point ("0"), or when the server resets the catch-up
-      // (below the retention floor), the hydrated rows are honestly
-      // UNRESUMABLE: truncate. In on-demand a full snapshot would strand
-      // never-subscribed whole-table rows as permanently-stale state — worse
-      // than a one-roundtrip refetch of the live subsets. The reset path
-      // unsubscribes IMMEDIATELY so the server's trailing unfiltered
-      // resnapshot is dropped on the floor (no handler), and the subset subs
-      // repopulate right after.
-      //
-      // It is registered first, so on every socket its truncate and deltas
-      // precede the subset snapshots. Ready never waits for data or for a socket:
-      // stale-while-revalidate, and each query awaits its own load.
-      const hc = consumeHydratedCursor()
-      let catchupId: string | null = null
-      // No resume point: drop the rows, honestly. They were hydrated with no
-      // cursor, or this run replaces another whose rows core kept (a `reload()`,
-      // ADR-0028 D3). No watch of this run holds them, so nothing would remove one
-      // the server has since deleted. The truncate does not look for rows first: a
-      // commit of the replaced run can still be queued behind a persisting write,
-      // and lands later. Core's truncate replay reloads every live demand.
-      const dropRows = hc === "0" || (hc === null && restarted)
-      if (hc !== null && hc !== "0") {
-        const id = `${table}#hydrate#${++subSeq}`
-        catchupId = id
-        const done = (): void => {
-          if (catchupId === id) catchupId = null
-          transport.unsubscribe(id)
-        }
-        transport.subscribe(
-          id,
-          table,
-          {
-            onSnap: () => {}, // catch-ups never snapshot; reset's resnapshot is dropped (unsubbed)
-            onSnapEnd: () => {},
-            onDelta: (op, key, cols) => {
-              // Unfiltered: a delete here is a real delete — no hold survives it.
-              if (op === "delete") {
-                for (const w of holders.get(key as string) ?? []) w.rows.delete(key as string)
-                holders.delete(key as string)
-              }
-              writeDelta(op, key as string, cols)
-            },
-            onUptodate: (ownTerminal) => {
-              flush()
-              if (ownTerminal) done()
-            },
-            onReset: () => {
-              truncateAll()
-              done() // before the trailing resnapshot frames arrive
-            },
-            onError: failRun,
-          },
-          undefined,
-          undefined,
-          undefined,
-          hc,
-        )
-      }
+      // Every row of this run is held by one of its watches, so nothing else may be
+      // here: not the rows of a server render, and not the rows core keeps across a
+      // `reload()`. Nothing would remove one the server has deleted. Core also keeps a
+      // later render's rows out from here on. The queries that are mounted load
+      // their own.
+      dropRows()
+      // Ready never waits for data or a socket: each query awaits its own load.
       // After `sync` has returned, so core has this run's handlers. A ready
       // callback of the app that throws surfaces from here: it is the app's error.
       void Promise.resolve().then(() => {
-        if (!alive) return
-        if (dropRows) truncateAll()
-        markReady()
+        if (alive) markReady()
       })
 
       const openWatch = (o: LoadSubsetOptions, onReady: () => void, onFail: (e: unknown) => void): Watch => {
@@ -594,51 +427,26 @@ export function doCollectionOptions(opts: {
           whole: o.limit == null,
           accepted,
           accept,
-          gen,
           rows: new Set(),
         }
         watches.add(w)
         const handler: SubHandler = {
-          onSnap: (_key, row) => {
-            const key = getKey(row as Record<string, unknown>)
-            ensureBegin()
-            // A held key's snapshot row is an upsert (the snapshot is never
-            // staler than the held synced row, C1′).
-            write(syncedHas(key) ? { type: "update", value: row } : { type: "insert", value: row })
-            hold(key, w)
-          },
-          onSnapEnd: () => {
+          onSnapshot: (rows) => {
+            // A render's read cannot be called back, so it can answer after a release.
+            if (!watches.has(w)) return
             w.bootstrapped = true
+            const receipt = holdRows(rows, w)
             w.accept()
-            afterApplied(flush(), onReady, onFail)
+            afterApplied(receipt, onReady, onFail)
           },
-          onDelta: (op, key, cols) => {
-            if (op !== "delete") {
-              writeDelta(op, key as string, cols)
-              hold(key as string, w)
-            } else if (unhold(key as string, w)) writeDelta(op, key as string, cols)
-          },
-          onUptodate: () => flush(),
-          onReset: () => {
-            // Below the retention floor on reconnect: whatever this watch held
-            // may be stale, and so may rows that covered fetches and cursor pages
-            // attributed to it, which its bounded resnapshot never restores. Only
-            // upstream's truncate replay knows every demand, so truncate; the new
-            // generation makes that replay reload each one with fresh subs, and
-            // the old subs' trailing frames find no handler.
-            afterApplied(truncateAll(), onReady, onFail)
-          },
-          // The transport restarts a sub that never bootstrapped from a fresh
-          // snapshot (reconnect before its snap-end): drop what the partial one
-          // delivered, so a row deleted meanwhile does not survive the restart.
-          onRestart: () => dropHolds(w),
+          onChanges: (changes) => void staged.push([w, changes]),
+          onCommit: applyStaged,
+          onReset: reloadAll,
           onError: (e) => {
             if (w.bootstrapped) return failRun(e)
             // Its first load failed. Nothing else depended on it but the requests
             // waiting to be covered by it, which fail with it.
             watches.delete(w)
-            dropHolds(w)
-            flush()
             failAccept(e)
             onFail(e)
           },
@@ -647,71 +455,29 @@ export function doCollectionOptions(opts: {
         return w
       }
 
-      // Cursor load-more (scroll-back). The live sub on `where` already streams
-      // deltas for the whole subset, so this is a one-shot fetch of the older
-      // rows the window now needs — NOT a new live registration.
+      // Cursor load-more (scroll-back). The watch on `where` already streams changes
+      // for the whole subset, so this is a one-shot page of the older rows the window
+      // now needs — NOT a new live registration.
       //
-      // The fetch frame is a serialized `LoadSubsetOptions` (ADR-0005): we forward TanStack's
-      // own `where` and `cursor` (whereFrom/whereCurrent) verbatim. The server
-      // composes `base AND whereCurrent` (ties, unbounded) and `base AND whereFrom`
-      // (next page, bounded by `limit`). It's ONE frame, so the server reads both
-      // halves at one seq (atomic) and the client applies the whole page in one
-      // macrotask — the write lands before any later delta. That ordering is what
-      // prevents a concurrent delete from being undone by a stale tie (ADR-0003).
-      //
-      // Rows are written insert-if-ABSENT: a boundary tie already in the window
-      // must not be re-inserted (a differing value would throw
-      // DuplicateKeySyncError and abort the transaction), and a key the live sub
-      // already holds keeps its fresher value. The live `where` sub stays the
-      // source of truth for anything currently in the collection.
+      // The fetch frame is a serialized `LoadSubsetOptions` (ADR-0005): TanStack's own
+      // `where` and `cursor` (whereFrom/whereCurrent) verbatim. The server composes
+      // `base AND whereCurrent` (ties, unbounded) and `base AND whereFrom` (next page,
+      // bounded by `limit`) and reads both at one moment (ADR-0003).
       //
       // A request the server cannot read as asked (see `sendable`) has a cursor
       // built from the same order, which it cannot read either: the page is then
-      // the whole readable `where` subset, with no cursor, order or limit. Rows
-      // already held are kept (insert-if-absent). When the covering watch was
-      // opened with no limit and has its snapshot, it already holds every row of
-      // its `where`, and so of this request's: nothing to fetch.
+      // the whole readable `where` subset, with no cursor, order or limit. When the
+      // covering watch was opened with no limit, it already holds every row of its
+      // `where`, and so of this request's: nothing to fetch.
       const loadMore = async (o: LoadSubsetOptions): Promise<void> => {
-        const { whereFrom, whereCurrent } = o.cursor!
-        const g = gen
         const where = readableWhere(o.where)
+        const cover = findCover(where)
+        if (!cover) throw new Error(`on-demand '${table}': a cursor request with no subscription on its where`)
+        if (cover.whole) return cover.accepted
+        const { whereFrom, whereCurrent } = o.cursor!
         const exact = where === o.where && serverCanSort(o.orderBy)
-        const cover = findCover(where) // the watch that keeps these rows live, as of the request
-        if (cover?.whole) return
-        const page = await transport.fetch({
-          t: "fetch",
-          fetchId: `${table}#fetch#${++subSeq}`,
-          collection: table,
-          where,
-          ...(exact ? { cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit } : {}),
-        })
-        // A request cancelled, a truncate (new generation), or a session cleaned
-        // up meanwhile: install nothing (cooperative cancellation; a page
-        // read before a truncate would come back as an unheld ghost).
-        if (!alive || o.signal?.aborted || g !== gen || (cover && !watches.has(cover))) return
-        // A subset load settles only once its rows are visible.
-        await installPage(page, cover)
-      }
-
-      /** A request a watch covers: its exact rows in one fetch, once the DO has
-       *  accepted the watch. */
-      const fetchCovered = async (acq: Acquisition, o: LoadSubsetOptions, w: Watch): Promise<void> => {
-        const askedAt = Date.now()
-        await w.accepted
-        if (!alive || acq.released || acq.gen !== gen) return
-        const page = await transport.fetch({
-          t: "fetch",
-          fetchId: `${table}#fetch#${++subSeq}`,
-          collection: table,
-          where: o.where,
-          orderBy: o.orderBy,
-          limit: o.limit,
-        }, askedAt)
-        // Released by every owner, or from before a truncate: install nothing. An
-        // acquisition can be shared, so one owner's abort does not cancel it —
-        // core releases an aborted owner, and the last release sets `released`.
-        if (!alive || acq.released || acq.gen !== gen) return
-        await installPage(page, w)
+        const page = exact ? { where, cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit } : { where }
+        await loadPage(cover, page, () => o.signal?.aborted === true)
       }
 
       /** The request as it is sent (ADR-0023 amendment 2026-11-17): one the
@@ -749,7 +515,10 @@ export function doCollectionOptions(opts: {
         if (o.offset) {
           return Promise.reject(new Error(`on-demand '${table}': a subset request with offset ${o.offset} and no cursor is unsupported`))
         }
-        const key = requestKey(o)
+        // A load with no limit stays true: the watch it is on brings every change of
+        // its rows. A window does not: when a row leaves it, the row that takes its
+        // place has not changed, so core asks again, and the answer must be read now.
+        const key = o.limit == null ? requestKey(o) : `window#${++subSeq}`
         const owned = outstanding.get(core) ?? []
         outstanding.set(core, owned)
         const existing = acquisitions.get(key)
@@ -768,7 +537,7 @@ export function doCollectionOptions(opts: {
           release(acq)
           reject(e)
         }
-        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, gen, settle: resolve, fail }
+        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, settle: resolve, fail }
         acquisitions.set(key, acq)
         owned.push(acq)
         // An error or a rejected receipt rejects THIS load (core surfaces it per
@@ -776,11 +545,13 @@ export function doCollectionOptions(opts: {
         //
         // A pending watch covers too: a compatible request mounted in the same
         // tick waits for it rather than opening a second subscription.
-        const cover = findCover(o.where, true)
+        const cover = findCover(o.where)
         if (cover) {
           cover.pins++
           acq.watch = cover
-          fetchCovered(acq, o, cover).then(resolve, fail)
+          // An acquisition can be shared, so one owner's abort does not cancel it: core
+          // releases an aborted owner, and the last release sets `released`.
+          loadPage(cover, o, () => acq.released).then(resolve, fail)
         } else {
           // Forward orderBy/limit so the snapshot is this request's bounded
           // window (recent N), not the whole where-subset. The watch's
@@ -808,96 +579,44 @@ export function doCollectionOptions(opts: {
         loadSubset,
         unloadSubset,
         cleanup: () => {
-          hydratedCursor = null // GC wiped the rows; a retained cursor would lie
           endRun((a) => a.settle())
         },
       }
     }
 
-    // eager — reconcile is ALWAYS armed: an eager snapshot is authoritative
-    // set semantics over synced rows, period (ADR-0011 D4). For the normal
-    // empty-at-first-snapshot flow it is a no-op; for ANY path where synced
-    // rows precede a snapshot — hydration with no resume point, hydration
-    // whose meta failed validation (rows land before importSyncMeta; no
-    // veto), futures we haven't imagined — it is what prevents a
-    // server-deleted held row from being stale forever. C1′ makes it sound
-    // mid-session too: a held synced key absent from a snapshot is deleted.
+    // Eager: one subscription, whose snapshot replaces every row in one commit. So a
+    // row the server deleted meanwhile goes, wherever it came from: a server render,
+    // the run a `reload()` replaces, or a commit core still had queued. Until then
+    // the old rows stay: no flash of empty.
     //
-    // The sub id is fresh per sync run, like an on-demand watch's (ADR-0023
-    // D8). A restart must not hand the replaced run's late frames to the new
-    // handler: a leftover snap-end would pass for a whole snapshot (ADR-0028).
-    const eagerSubId = `${table}#${++subSeq}`
-    /** The one way this run ends by itself. */
-    const fail = (e: unknown): void => {
-      transport.unsubscribe(eagerSubId)
-      params.fail(e)
-    }
-    // The keys of the snapshot in progress. A snapshot is authoritative SET
-    // semantics over the synced rows: held keys absent from it were deleted
-    // server-side, and snapshots carry no tombstones (ADR-0011 D4). The rest is
-    // deleted at ITS boundary; no truncate, so a hydrated first paint never
-    // flashes empty. An EMPTY snapshot (the server wiped the table) still
-    // reconciles everything away.
-    let snapKeys = new Set<string>()
-    const handler: SubHandler = {
-      onSnap: (_key, row) => {
-        ensureBegin()
-        const key = getKey(row as Record<string, unknown>)
-        snapKeys.add(key)
-        // A held key's snapshot row is an upsert: hydrated rows may have
-        // changed since dehydration, and a differing insert would throw
-        // DuplicateKeySyncError. With the C1′ barrier a snapshot row is
-        // never staler than the held synced row, so the snapshot wins.
-        write(syncedHas(key) ? { type: "update", value: row } : { type: "insert", value: row })
+    // The sub id is fresh per sync run, so a replaced run's late frames find no
+    // handler (ADR-0023 D8).
+    const subId = `${table}#${++subSeq}`
+    let running = true
+    if (complete) markReady()
+    transport.subscribe(
+      subId,
+      table,
+      {
+        onSnapshot: (rows) => {
+          if (!running) return // a render's read cannot be called back
+          transact(() => rows.forEach((row) => write({ type: "insert", value: row })), { snapshot: true })
+          complete = true
+          markReady()
+        },
+        onChanges: (changes) => {
+          transact(() => {
+            for (const { op, key, cols } of changes) op === "delete" ? write({ type: "delete", key: key as string }) : upsert(cols)
+          })
+        },
+        onError: params.fail,
       },
-      onSnapEnd: () => {
-        const sd = syncedData()
-        if (!sd) throw new Error("snapshot reconcile requires collection._state.syncedData (incompatible @tanstack/db)")
-        for (const key of sd.keys()) {
-          // ensureBegin only when a delete is actually due — the common
-          // converged/empty case stays boundary-free.
-          if (!snapKeys.has(key)) {
-            ensureBegin()
-            write({ type: "delete", key })
-          }
-        }
-        snapKeys = new Set()
-        afterApplied(flush(), markReady, fail)
-      },
-      onDelta: (op, key, cols) => writeDelta(op, key as string, cols),
-      // The transport restarts a sub that never bootstrapped from a fresh
-      // snapshot (a drop before its snap-end). Undo what the partial snapshot
-      // wrote, in the still-open transaction, so a row deleted meanwhile is not
-      // carried over; rows that still exist are re-upserted by the
-      // replacement before the commit (no flash).
-      onRestart: () => {
-        for (const key of snapKeys) {
-          ensureBegin()
-          write({ type: "delete", key })
-        }
-        snapKeys = new Set()
-      },
-      onUptodate: () => flush(),
-      onReset: () => {
-        flush()
-        begin()
-        truncate()
-        afterApplied(track(commit()), () => {}, fail)
-      },
-      onError: fail,
-    }
-    const hc = consumeHydratedCursor()
-    // Hydrated (ADR-0011 D3): the rows were applied upstream as synced upserts
-    // before we ran. Resume from the dehydrated cursor (server catch-up; below
-    // the floor an honest reset + resnapshot) — or, with no resume point ("0"),
-    // take a fresh snapshot and reconcile it.
-    transport.subscribe(eagerSubId, table, handler, where, undefined, undefined, hc === null || hc === "0" ? undefined : hc)
-    // Ready NOW when hydrated: stale-while-revalidate is the explicit SSR
-    // contract — first paint renders the hydrated rows, the boundary converges them.
-    if (hc !== null) markReady()
+      where,
+    )
     return () => {
-      hydratedCursor = null // GC wiped the rows; a retained cursor would lie
-      transport.unsubscribe(eagerSubId)
+      running = false
+      complete = false // core drops the rows, or a `reload()` wants new ones
+      transport.unsubscribe(subId)
     }
   }
 
@@ -926,102 +645,24 @@ export function doCollectionOptions(opts: {
     await transport.sendMut({ t: "mut", txId: params.transaction.id, collection: table, ops })
   }
 
-  // SSR syncMeta hooks (ADR-0011 D3) — called by TanStack's DbClient
-  // dehydrate/hydrate. The eager
-  // `where` fingerprint is the codec envelope — stable for the same
-  // constructor code; a cross-deploy false mismatch merely downgrades to the
-  // (always-sound) snapshot-reconcile path.
-  const whereFingerprint = where == null ? undefined : codecEncode(where)
-  // Merged-upstream contract (client.ts applyRows): on every hydrated chunk,
-  // upstream asks exportSyncMeta() for the CURRENT meta and — when it exists —
-  // routes the incoming meta through mergeSyncMeta. A fresh browser-side
-  // adapter must therefore export UNDEFINED, not {cursor:"0"}: it holds no
-  // claim, and a "0" claim would win the MIN-merge against every real
-  // dehydrated cursor, silently downgrading all hydration to the
-  // snapshot-reconcile path. "0" stays a REAL claim ("no resume point" — the
-  // honest-truncate route); no-claim is the absence of meta. On the server the
-  // SSR transport's reads establish the position this exports.
-  const exportSyncMeta = (): DoSyncMeta | undefined => {
-    // While a commit's receipt is unsettled the boundary cursor is not yet a
-    // sound claim — export the last fully-settled position instead (see
-    // pendingReceipts). Under-claiming is always safe.
-    const live = pendingReceipts === 0 ? transport.appliedCursor : settledCursor
-    const cursor = transport.hasPosition ? live : hydratedCursor
-    if (cursor === null) return undefined
-    return {
-      v: 1,
-      cursor,
-      ...(whereFingerprint === undefined ? {} : { where: whereFingerprint }),
-    }
-  }
-  const importSyncMeta = (meta: unknown): void => {
-    // Upstream applies the dehydrated rows BEFORE this runs — there is no
-    // veto. So a validation failure must fail loud AND fail safe: the rows
-    // are in syncedData regardless, and silently skipping our bookkeeping
-    // would start sync down the no-resume path with no reconcile intent —
-    // a server-deleted hydrated row would then be stale forever. Set the
-    // safe state ("0" → snapshot + reconcile) FIRST, then throw so the
-    // version/corruption skew still surfaces to the app.
-    let m: DoSyncMeta
-    try {
-      m = parseSyncMeta(meta)
-    } catch (e) {
-      hydratedCursor = "0"
-      throw e
-    }
-    if (m.where === whereFingerprint) {
-      hydratedCursor = m.cursor
-      transport.seedCursor(m.cursor)
-    } else {
-      // The rows were dehydrated under a DIFFERENT eager filter: the cursor
-      // is not a sound resume point for ours (see DoSyncMeta). "0" routes the
-      // sync start to snapshot + reconcile; the transport cursor stays
-      // unseeded so a bootstrap-window reconnect resnapshots too.
-      hydratedCursor = "0"
-    }
-  }
-  const mergeSyncMeta = (current: unknown, incoming: unknown): DoSyncMeta => {
-    // Same fail-loud-but-SAFE contract as importSyncMeta: upstream calls
-    // merge (then import) AFTER applying the chunk's rows, so a parse throw
-    // here also can't veto anything — and upstream never reaches
-    // importSyncMeta when merge throws, which would skip the safety net.
-    let a: DoSyncMeta
-    let b: DoSyncMeta
-    try {
-      a = parseSyncMeta(current)
-      b = parseSyncMeta(incoming)
-    } catch (e) {
-      hydratedCursor = "0"
-      throw e
-    }
-    // Fingerprint skew between the two sides means SOME chunk's rows were
-    // dehydrated under a filter that is not ours — and they were APPLIED (no
-    // veto). MIN would let the matching side's cursor survive the merge and
-    // sail through import's fingerprint check, leaving the foreign rows with
-    // no catch-up that covers them (codex review). No sound joint resume
-    // point exists: return the honest "0" (snapshot-reconcile / on-demand
-    // truncate route) under OUR fingerprint so import routes it there.
-    if (a.where !== b.where) {
-      return { v: 1, cursor: "0", ...(whereFingerprint === undefined ? {} : { where: whereFingerprint }) }
-    }
-    // MIN is self-healing: a late chunk's rows were already applied over
-    // newer state (no veto); resuming from the EARLIER position replays the
-    // window idempotently and re-freshens whatever the chunk clobbered.
-    return BigInt(a.cursor) <= BigInt(b.cursor) ? a : b
-  }
-
   const options = {
     id: opts.id ?? table,
     getKey,
     syncMode,
-    sync: { sync, rowUpdateMode: "partial", exportSyncMeta, importSyncMeta, mergeSyncMeta },
+    sync: {
+      sync,
+      rowUpdateMode: "full",
+      // Core asks on `dehydrate()` and tells on `hydrate()`, for this collection alone.
+      exportSyncMeta: () => (complete ? { complete } : undefined),
+      importSyncMeta: () => void (complete = true),
+    },
     onInsert: mutationFn,
     onUpdate: mutationFn,
     onDelete: mutationFn,
   }
   // Descriptor opt-in: a `collectionOptions("id", …)`
   // descriptor over this config materializes per DbClient through this
-  // factory, giving each client FRESH adapter state (hydratedCursor, subIds).
+  // factory, giving each client FRESH adapter state.
   // The transport is deliberately not recreated — it is the caller's; SSR
   // callers construct a per-request transport in their own factory closure.
   return withCollectionConfigFactory(

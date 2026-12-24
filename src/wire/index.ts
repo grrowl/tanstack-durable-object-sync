@@ -11,6 +11,7 @@ export type {
   MutOp,
   RowOp,
   ServerFrame,
+  Token,
   TxId,
   WireExpression,
   WireOrderBy,

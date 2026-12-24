@@ -3,7 +3,7 @@
 // survive eviction while instance memory does not, so the mixin writes through
 // (sub/unsub/close) and restores this index from SQLite on every construction
 // — a wake with surviving sockets keeps its live queries. An actual reconnect
-// (socket close) still recovers via the client's `sub`+`since` path (M7).
+// (socket close) still recovers via the client's `sub` with its token.
 //
 // A subscription carries an optional `where` predicate IR (M5). It is compiled
 // with @tanstack/db's own evaluator so server-side filtering matches the

@@ -39,7 +39,6 @@ const spyControls = (present: Set<string> = new Set()) => {
       write: (m: unknown) => calls.push(["write", m]),
       commit: () => calls.push(["commit"]),
       markReady: () => calls.push(["markReady"]),
-      truncate: () => calls.push(["truncate"]),
     },
   }
 }
@@ -58,7 +57,7 @@ function fakeTransport(page: Array<unknown> = []) {
     connect: async () => {},
     subscribe: async (subId: string, _table: string, handler: SubHandler, where?: unknown) => {
       subs.push({ subId, where })
-      handler.onSnapEnd() // empty snapshot -> resolves loadSubset
+      handler.onSnapshot([]) // empty snapshot -> resolves loadSubset
     },
     unsubscribe: (subId: string) => unsubs.push(subId),
     fetch: async (frame: FetchFrame) => {
@@ -150,10 +149,11 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
 
     const base = whereEq("room", "r1")
     const cursor = { whereFrom: whereFunc("lt", "body", "16"), whereCurrent: whereEq("body", "16"), lastKey: "t1" }
+    await res.loadSubset({ where: base, orderBy: cursorOrderBy, limit: 5 }) // the window's own load
     await res.loadSubset({ where: base, orderBy: cursorOrderBy, limit: 5, cursor })
 
     // A cursor load is a one-shot fetch — it registers no live subscription.
-    expect(subs.length).toBe(0)
+    expect(subs.length).toBe(1)
     // ONE frame, so the server reads both halves at one seq (atomic).
     expect(fetches.length).toBe(1)
     const f = fetches[0]!
@@ -163,29 +163,34 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
     expect(f.where).toEqual(base)
     expect(f.cursor).toEqual({ whereFrom: cursor.whereFrom, whereCurrent: cursor.whereCurrent })
     expect(f.limit).toBe(5)
-    // The whole page lands in the collection as inserts.
+    // The whole page lands in the collection.
     const writes = calls.filter((c) => c[0] === "write").map((c) => (c[1] as { value: unknown }).value)
     expect(writes).toEqual(page)
   })
 
-  it("writes page rows insert-if-absent: a tie already in the collection is skipped", async () => {
-    // The boundary tie "t1" is already present (it was in the initial window).
-    // Re-inserting it as a sync `insert` with a stale value would throw
-    // DuplicateKeySyncError and abort the open transaction — so it must be
-    // skipped, leaving the live sub's value intact.
+  it("a page's row wins over the held one: it was read later than anything already delivered", async () => {
     const page = [
       { id: "t1", body: "16" },
       { id: "n1", body: "15" },
     ]
     const { transport } = fakeTransport(page)
-    const { calls, res } = startOnDemand(transport, new Set(["t1"]))
-
+    const { calls, res } = startOnDemand(transport)
     const base = whereEq("room", "r1")
     const cursor = { whereFrom: whereFunc("lt", "body", "16"), whereCurrent: whereEq("body", "16") }
+    await res.loadSubset({ where: base, orderBy: cursorOrderBy, limit: 5 })
     await res.loadSubset({ where: base, orderBy: cursorOrderBy, limit: 5, cursor })
+    // An `update` of a whole row is an upsert; an `insert` of a held key would throw.
+    expect(calls.filter((c) => c[0] === "write").map((c) => c[1])).toEqual(page.map((value) => ({ type: "update", value })))
+  })
 
-    const writes = calls.filter((c) => c[0] === "write").map((c) => (c[1] as { value: { id: string } }).value)
-    expect(writes.map((v) => v.id)).toEqual(["n1"]) // t1 (present) skipped, n1 written
+  it("a cursor request with nothing that keeps its rows live is refused", async () => {
+    // Core asks for more only under a window it has loaded. Rows installed without a
+    // subscription would never change again, so there is no such answer.
+    const { fetches, transport } = fakeTransport()
+    const { res } = startOnDemand(transport)
+    const cursor = { whereFrom: whereFunc("lt", "body", "16"), whereCurrent: whereEq("body", "16") }
+    await expect(res.loadSubset({ where: whereEq("room", "r1"), limit: 5, cursor })).rejects.toThrow(/no subscription on its where/)
+    expect(fetches).toEqual([])
   })
 
   it("takes no live refcount, so a sibling query's sub survives its unload", async () => {
@@ -217,14 +222,13 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
   // processed, so the delete wins. Pins that ordering: the page is applied,
   // THEN the concurrent delete arrives, and the row stays gone.
   it("does NOT resurrect a row deleted concurrently during scroll-back", async () => {
-    // Real collection state as a Map, so insert-if-absent + delete are real.
+    // Real collection state as a Map, so upsert + delete are real.
     const rows = new Map<string, Msg>([["m81", { id: "m81", body: "81" }]]) // boundary row, in window
     const controls = {
       collection: { get: (k: string) => rows.get(k) },
       begin: () => {},
       commit: () => {},
       markReady: () => {},
-      truncate: () => rows.clear(),
       write: (m: { type: string; value?: { id: string }; key?: string }) => {
         if (m.type === "delete") rows.delete(m.key!)
         else rows.set(m.value!.id, m.value as Msg)
@@ -235,7 +239,7 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
     const transport = {
       subscribe: async (_s: string, _t: string, h: SubHandler) => {
         liveHandler = h
-        h.onSnapEnd()
+        h.onSnapshot([])
       },
       unsubscribe: () => {},
       // One atomic page: ties (m81) + next page (m80) at one seq.
@@ -257,8 +261,8 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
     // delete delta — the real receive order for a single-frame fetch.
     await res.loadSubset({ where: whereEq("room", "r1"), orderBy: cursorOrderBy, limit: 5, cursor })
 
-    liveHandler!.onDelta("delete", "m81", undefined) // concurrent delete arrives next
-    liveHandler!.onUptodate()
+    liveHandler!.onChanges([{ op: "delete", key: "m81" }]) // concurrent delete arrives next
+    liveHandler!.onCommit!()
 
     expect(rows.has("m81")).toBe(false) // m81 must stay deleted, not be resurrected
   })

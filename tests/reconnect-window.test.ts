@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY: PRE-EXISTING bug found while grilling ADR-0011's forced-reconnect
@@ -55,7 +56,7 @@ async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
 }
 
 describe("reconnect window (drop → demand-driven connect before the timer)", () => {
-  it("a mutation-driven connect still resubscribes from the cursor", async () => {
+  it("a mutation-driven connect still resubscribes with the token", async () => {
     const fakes: Array<Fake> = []
     const t = new WebSocketTransport({
       url: "wss://fake",
@@ -66,14 +67,9 @@ describe("reconnect window (drop → demand-driven connect before the timer)", (
         return f.ws
       },
     })
-    t.subscribe(
-      "s1",
-      "messages",
-      { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} },
-    )
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     fakes[0]!.emit("message", { data: codec.encode({ t: "snap-end", sub: "s1", seq: "5" } satisfies ServerFrame) })
-    expect(t.appliedCursor).toBe("5")
 
     // Unexpected drop...
     fakes[0]!.emit("close", {})
@@ -83,13 +79,13 @@ describe("reconnect window (drop → demand-driven connect before the timer)", (
     // after open(), and the committed reply below needs its waiter registered.
     await waitFor(() => fakes.length === 2 && fakes[1]!.sent.some((f) => f.t === "mut"))
 
-    // The demand-driven socket must carry the resubscription, from the cursor.
+    // The demand-driven socket must carry the resubscription, from its place.
     const resub = fakes[1]!.sent.find((f) => f.t === "sub") as Extract<ClientFrame, { t: "sub" }> | undefined
     expect(resub).toBeDefined()
-    expect(resub!.since).toBe("5")
+    expect(resub!.token).toEqual({ logId: "log-1", seq: "5" })
 
     // Settle the in-flight mutation cleanly, then shut down.
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "tx1", seq: "6" } satisfies ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "tx1" } satisfies ServerFrame) })
     await mut
     t.close()
   })

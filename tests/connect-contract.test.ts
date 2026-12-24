@@ -7,6 +7,7 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame } from "../src/wire/frames.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY (docs/contract.md, "Connection"): the connect/close boundary is the client's
@@ -15,10 +16,6 @@ import { answersHello } from "./hello.ts"
 // (issue #38) through the AbortSignal handed to `open`.
 
 const codec = createFrameCodec()
-
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   const start = Date.now()
@@ -66,7 +63,7 @@ describe("connect() contract — never resolves disconnected (#37)", () => {
       open: () => new Promise<WebSocketLike>((res) => (release = () => res(fake.ws))),
     })
 
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await waitFor(() => release !== null)
     // Handshake still in flight: no frame has escaped.
     expect(fake.sent.length).toBe(0)

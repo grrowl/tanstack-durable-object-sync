@@ -13,7 +13,6 @@ import { decode as decodeValue, encode as encodeValue } from "../wire/codec.ts"
 
 export interface SeenTx {
   ok: boolean
-  cursor: string | null
   error: string | null
   /** Machine-readable rejection code (e.g. VALIDATION); null when the original
    *  rejection carried none. Persisted so a replay is shaped identically to the
@@ -25,21 +24,20 @@ export interface SeenTx {
 
 export function lookupTx(sql: SqlStorage, txId: string): SeenTx | null {
   const rows = Array.from(
-    sql.exec<{ ok: number; cursor: string | null; error: string | null; error_code: string | null; result: string | null }>(
-      "SELECT ok, cursor, error, error_code, result FROM _sync_seen_tx WHERE tx_id = ?",
+    sql.exec<{ ok: number; error: string | null; error_code: string | null; result: string | null }>(
+      "SELECT ok, error, error_code, result FROM _sync_seen_tx WHERE tx_id = ?",
       txId,
     ),
   )
   if (rows.length === 0) return null
   const r = rows[0]!
-  return { ok: r.ok === 1, cursor: r.cursor, error: r.error, errorCode: r.error_code, result: r.result }
+  return { ok: r.ok === 1, error: r.error, errorCode: r.error_code, result: r.result }
 }
 
 export function recordTx(
   sql: SqlStorage,
   txId: string,
   ok: boolean,
-  cursor: string | null,
   error: string | null,
   errorCode: string | null,
   result: string | null,
@@ -47,10 +45,9 @@ export function recordTx(
   // REPLACE: a command's outcome takes the place of its reservation. Nothing else
   // is replaced, because a txId with a receipt never runs again.
   sql.exec(
-    "INSERT OR REPLACE INTO _sync_seen_tx(tx_id, ok, cursor, error, error_code, result, ts) VALUES (?, ?, ?, ?, ?, ?, unixepoch()*1000)",
+    "INSERT OR REPLACE INTO _sync_seen_tx(tx_id, ok, error, error_code, result, ts) VALUES (?, ?, ?, ?, ?, unixepoch()*1000)",
     txId,
     ok ? 1 : 0,
-    cursor,
     error,
     errorCode,
     result,
@@ -62,7 +59,7 @@ export function recordTx(
  *  resend waits for it and does not read this. */
 export function reserveTx(sql: SqlStorage, txId: string): void {
   const message = "the object restarted while the command ran; it may have run in part, and was not run again"
-  recordTx(sql, txId, false, null, message, "OUTCOME_UNKNOWN", null)
+  recordTx(sql, txId, false, message, "OUTCOME_UNKNOWN", null)
 }
 
 /** Encode a command result for storage; null for `undefined`. Throws (via the

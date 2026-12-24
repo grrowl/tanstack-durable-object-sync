@@ -223,7 +223,7 @@ async function snapshotMembers(where: unknown): Promise<Array<string>> {
   const frames = await collectUntil(ws, (f) => f.t === "snap-end" || f.t === "reset")
   ws.close()
   if (frames.at(-1)!.t !== "snap-end") throw new Error("sub refused")
-  return frames.flatMap((f) => (f.t === "snap" ? [f.key as string] : [])).sort()
+  return frames.flatMap((f) => (f.t === "snap" ? [(f.row as { id: string }).id] : [])).sort()
 }
 
 async function deltaMembers(where: unknown): Promise<Array<string>> {

@@ -26,8 +26,8 @@ describe("Broadcaster (M4 egress coalescer)", () => {
     b.flushOne(ws)
     const ds = deltas(sent)
     expect(ds.length).toBe(1)
-    expect(ds[0]).toMatchObject({ op: "update", key: "a", cols: { body: "v2" }, seq: "2" })
-    expect(sent.filter((s) => s.frame.t === "uptodate").length).toBe(1)
+    expect(ds[0]).toMatchObject({ op: "update", key: "a", cols: { body: "v2" } })
+    expect(sent.filter((s) => s.frame.t === "uptodate").map((s) => s.frame)).toEqual([{ t: "uptodate", seq: "2" }])
   })
 
   it("keeps distinct keys as separate deltas", () => {

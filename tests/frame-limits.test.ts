@@ -298,7 +298,7 @@ describe("oversize client mutation frames (ADR-0018)", () => {
             if (answersHello(data, (type, ev) => listeners.get(type)!(ev))) return;
             state.writes++;
             if (refuses) throw new Error("socket refused the send");
-            queueMicrotask(() => listeners.get("message")!({ data: codec.encode({ t: "committed", txId: "tx", seq: "1" }) }));
+            queueMicrotask(() => listeners.get("message")!({ data: codec.encode({ t: "committed", txId: "tx" }) }));
           },
           close: () => void (state.closed = true),
           addEventListener: (type, l) => void listeners.set(type, l),

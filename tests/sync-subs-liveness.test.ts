@@ -162,7 +162,6 @@ function onDemandControls() {
     commit: () => true,
     markReady: () => {},
     fail: () => {},
-    truncate: () => {},
   }
 }
 
@@ -337,11 +336,8 @@ describe("_sync_subs row count == live subscriptions across churn (ADR-0019)", (
     // emits them). Driven through the transport directly so the reconnect path is
     // exercised without the collection lifecycle.
     const noop = {
-      onSnap: () => {},
-      onSnapEnd: () => {},
-      onDelta: () => {},
-      onUptodate: () => {},
-      onReset: () => {},
+      onSnapshot: () => {},
+      onChanges: () => {},
       onError: () => {},
     }
     transport.subscribe("messages#a", "messages", noop)

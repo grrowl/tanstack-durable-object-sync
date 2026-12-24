@@ -46,8 +46,10 @@ interface Link {
   hold: boolean
   only?: ReadonlyArray<string>
   held: Array<{ t: string; deliver: () => void }>
+  /** Every inbound frame type so far, held or not. */
+  seen: Array<string>
 }
-const link = (over: Partial<Link> = {}): Link => ({ down: false, attempts: 0, hold: false, held: [], ...over })
+const link = (over: Partial<Link> = {}): Link => ({ down: false, attempts: 0, hold: false, held: [], seen: [], ...over })
 const codec = createFrameCodec()
 /** A real transport to the DO, with a dial that can fail and inbound frames that can be held. */
 function transportFor(r: string, l: Link): WebSocketTransport<TestApi> {
@@ -68,6 +70,7 @@ function transportFor(r: string, l: Link): WebSocketTransport<TestApi> {
           if (type !== "message") return ws.addEventListener(type as never, fn as never)
           ws.addEventListener("message", (ev) => {
             const t = codec.decode(ev.data as ArrayBuffer).t
+            l.seen.push(t)
             if (l.hold && (!l.only || l.only.includes(t))) l.held.push({ t, deliver: () => fn(ev as never) })
             else fn(ev as never)
           })
@@ -141,7 +144,7 @@ describe("collection.reload()", () => {
     const write = messages.insert({ id: "w", body: "w" }).when("settled").catch(() => {}) // persisting: its receipt is held
     const hi = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "hi")))
     void hi.preload().catch(() => {})
-    await waitFor(() => t.appliedCursor !== "0") // the subset's snapshot arrived...
+    await waitFor(() => l.seen.includes("snap-end")) // the subset's snapshot arrived...
     expect(messages.has("a")).toBe(false) // ...and its commit is queued behind the write
 
     await disconnect(r, l)

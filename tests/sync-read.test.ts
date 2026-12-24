@@ -59,8 +59,8 @@ describe("read path: subscribe -> snapshot (M3)", () => {
     const frames = await collectUntil(ws, (f) => f.t === "snap-end")
 
     const snaps = frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap")
-    expect(snaps.map((s) => s.key).sort()).toEqual(["a", "b"])
-    expect(snaps.find((s) => s.key === "a")?.row).toEqual({ id: "a", body: "hi" })
+    expect(snaps.map((s) => (s.row as { id: string }).id).sort()).toEqual(["a", "b"])
+    expect(snaps.map((s) => s.row)).toContainEqual({ id: "a", body: "hi" })
     const end = frames.at(-1)
     expect(end?.t).toBe("snap-end")
     if (end?.t === "snap-end") expect(end.sub).toBe("s1")

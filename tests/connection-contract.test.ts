@@ -12,6 +12,7 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import { CLOSE_PROTOCOL, type ClientFrame, PROTOCOL_VERSION, type ServerFrame } from "../src/wire/frames.ts"
+import { type Fake, fakes } from "./fake-socket.ts"
 import { sayHello } from "./hello.ts"
 import type { TestApi } from "./test-worker.ts"
 
@@ -23,63 +24,6 @@ import type { TestApi } from "./test-worker.ts"
 const codec = createFrameCodec()
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 afterEach(() => vi.restoreAllMocks())
-
-// ---- fake server side ------------------------------------------------------
-
-interface Fake {
-  ws: WebSocketLike
-  /** Every frame the client sent on this socket, hello included. */
-  sent: Array<ClientFrame>
-  closed: boolean
-  /** What `send` does before it records, for a socket that refuses frames. */
-  onSend?: (f: ClientFrame) => void
-  frame: (f: ServerFrame) => void
-  hello: (logId?: string, v?: number) => void
-  drop: (code: number, reason?: string) => void
-}
-
-function fakeSocket(): Fake {
-  const listeners = new Map<string, (ev: { data?: unknown }) => void>()
-  const fake: Fake = {
-    sent: [],
-    closed: false,
-    frame: (f) => listeners.get("message")!({ data: codec.encode(f) }),
-    hello: (logId = "log-1", v = PROTOCOL_VERSION) => fake.frame({ t: "hello", v, logId }),
-    drop: (code, reason) => listeners.get("close")!({ code, reason } as never),
-    ws: {
-      send: (data) => {
-        const f = codec.decode(data as ArrayBuffer) as ClientFrame
-        fake.onSend?.(f)
-        fake.sent.push(f)
-      },
-      close: () => void (fake.closed = true),
-      addEventListener: (type, l) => void listeners.set(type, l),
-      removeEventListener: () => {},
-    },
-  }
-  return fake
-}
-
-/** A transport over fake sockets. `greet` answers each hello by itself. */
-function fakes(opts: Partial<TransportOptions> & { greet?: boolean; prepare?: (f: Fake, n: number) => void } = {}) {
-  const { greet = true, prepare, ...rest } = opts
-  const sockets: Array<Fake> = []
-  const closed: Array<[number | undefined, string | undefined]> = []
-  const t = new WebSocketTransport({
-    url: "wss://fake",
-    reconnectDelay: () => 1,
-    onClosed: (code, reason) => closed.push([code, reason]),
-    open: () => {
-      const f = fakeSocket()
-      const n = sockets.push(f)
-      if (greet) f.onSend = (x) => void (x.t === "hello" && queueMicrotask(() => f.hello()))
-      prepare?.(f, n)
-      return f.ws
-    },
-    ...rest,
-  })
-  return { t, sockets, closed }
-}
 
 const kinds = (f: Fake): Array<string> => f.sent.map((x) => (x.t === "sub" ? `sub:${x.subId}` : x.t))
 const mut = (txId: string): Extract<ClientFrame, { t: "mut" }> => ({
@@ -100,11 +44,8 @@ function reader(over: Partial<SubHandler> = {}): { handler: SubHandler; failed: 
     errors,
     failed,
     handler: {
-      onSnap: none,
-      onSnapEnd: none,
-      onDelta: none,
-      onUptodate: none,
-      onReset: none,
+      onSnapshot: none,
+      onChanges: none,
       onError: (e) => {
         errors.push(e)
         fail(e)
@@ -209,7 +150,7 @@ describe("hello", () => {
     expect((await a.failed).message).toMatch(/no answer within 60 ms \(not connected: no hello from the server/)
     expect(sockets[0]!.sent.map((f) => f.t)).toEqual(["hello"])
 
-    const b = reader({ onSnapEnd: () => answered() })
+    const b = reader({ onSnapshot: () => answered() })
     let answered!: () => void
     const done = new Promise<void>((r) => (answered = r))
     t.subscribe("b", "messages", b.handler)
@@ -620,24 +561,6 @@ describe("one failure path", () => {
     expect(log).toHaveBeenCalled()
   })
 
-  it("a subscription made by a handler during an install is sent once", async () => {
-    const { t, sockets } = fakes()
-    let added = false
-    const adder = reader({
-      onRestart: () => {
-        if (!added) t.subscribe("c", "messages", reader().handler)
-        added = true
-      },
-    })
-    t.subscribe("a", "messages", adder.handler)
-    t.subscribe("b", "messages", reader().handler)
-    await t.connect()
-    sockets[0]!.drop(1006)
-    await t.connect()
-    expect(kinds(sockets[1]!).sort()).toEqual(["hello", "sub:a", "sub:b", "sub:c"])
-    t.close()
-  })
-
   it("a predicate that cannot be sent is refused at once, and starts no retries", async () => {
     const { t, sockets } = fakes()
     const val = (value: unknown): unknown => ({ type: "func", name: "eq", args: [{ type: "ref", path: ["body"] }, { type: "val", value }] })
@@ -668,7 +591,7 @@ describe("a write is sent again only to the log it was first sent to", () => {
     expect(e).toBeInstanceOf(ConnectionLostError)
     expect(e.message).toMatch(/log changed/)
     expect(sockets[1]!.sent.slice(1)).toEqual([mut("new")])
-    sockets[1]!.frame({ t: "committed", txId: "new", seq: "1" })
+    sockets[1]!.frame({ t: "committed", txId: "new" })
     await unsent
     t.close()
   })

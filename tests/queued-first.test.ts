@@ -1,23 +1,15 @@
-import { SELF } from "cloudflare:test"
+import { env, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
-// WHY (ADR-0011 C1′, generalizing ADR-0002 C1): the client's single cursor may
-// only ever advance over a CONTIGUOUS applied prefix. Any server emission that
-// advances the cursor (`snap-end`, catch-up `uptodate`, `committed`) must
-// therefore be preceded by a flush of that socket's pending coalesced deltas —
-// otherwise the cursor claims a seq whose delta is still sitting in the
-// broadcaster buffer, and a drop before the tick loses that write forever
-// (reconnect resumes from the claimed seq and skips it).
+// WHY: what a socket receives is in log order. A snapshot or a catch-up reads the
+// object as it is now, so the changes still queued for that socket must go first, or
+// an older state of a row could arrive after a newer one.
 //
-// This drives the failing interleaving found in adversarial review: two
-// collections multiplexed on one socket; a write to `files` is enqueued but
-// unflushed (the SlowTickDO never ticks); the same socket then opens a
-// `messages` catch-up sub. The catch-up's `uptodate` carries the current seq —
-// which includes the files write — so the files delta MUST be on the wire
-// before it.
+// The SlowTickDO never flushes its queue inside a test. A write to `files` is queued
+// for a socket, and the same socket then opens a subscription on `messages`.
 
 const codec = createFrameCodec()
 
@@ -49,8 +41,8 @@ async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
 
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))
 
-describe("cursor barrier: pending deltas flush before any cursor-advancing frame (C1′)", () => {
-  it("a catch-up sub on one collection cannot advance the cursor past another collection's buffered delta", async () => {
+describe("queued deltas go before a new subscription's answer", () => {
+  it("a catch-up on one collection comes after another collection's queued delta", async () => {
     const room = `barrier-${crypto.randomUUID()}`
     const ws1 = await openWs(`/slow/${room}`)
     const ws2 = await openWs(`/slow/${room}`)
@@ -62,35 +54,34 @@ describe("cursor barrier: pending deltas flush before any cursor-advancing frame
     send(ws1, { t: "sub", subId: "f1", collection: "files" })
     await waitFor(() => f1.filter((f) => f.t === "snap-end").length === 2)
 
-    // A confirmed write gives ws1 a real cursor S1 > 0 (catch-up needs one).
+    // A confirmed write gives a position to resume from.
     send(ws1, { t: "mut", txId: "tx-m", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "hi" } }] })
     await waitFor(() => f1.some((f) => f.t === "committed"))
-    const s1 = (f1.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
+    const s1 = await head(env.SLOW_DO.get(env.SLOW_DO.idFromName(room)))
 
     // ws2 writes to `files`: ws1's delta for it is enqueued but NOT flushed
     // (SlowTickDO's coalescer never ticks inside this test).
     send(ws2, { t: "mut", txId: "tx-f", collection: "files", ops: [{ type: "insert", key: "x", cols: { id: "x", name: "doc" } }] })
     await waitFor(() => f2.some((f) => f.t === "committed"))
-    const s2 = (f2.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
+    const s2 = await head(env.SLOW_DO.get(env.SLOW_DO.idFromName(room)))
     expect(BigInt(s2)).toBeGreaterThan(BigInt(s1))
 
-    // Same socket now opens a messages catch-up sub from S1. Its `uptodate`
-    // carries the current seq (>= S2) and the client advances on it — so the
-    // buffered files delta must arrive FIRST.
+    // The same socket now opens a messages catch-up from S1, which ends at the
+    // current seq (>= S2). The queued files delta must arrive first.
     const before = f1.length
-    send(ws1, { t: "sub", subId: "m2", collection: "messages", since: s1 })
+    send(ws1, { t: "sub", subId: "m2", collection: "messages", token: tokenAt(ws1, s1) })
     await waitFor(() => f1.slice(before).some((f) => f.t === "uptodate" && BigInt(f.seq) >= BigInt(s2)))
 
     const since = f1.slice(before)
     const deltaIdx = since.findIndex((f) => f.t === "d" && f.sub === "f1" && f.key === "x")
     const boundaryIdx = since.findIndex((f) => f.t === "uptodate" && BigInt(f.seq) >= BigInt(s2))
     expect(deltaIdx).toBeGreaterThanOrEqual(0) // the buffered delta was flushed at all
-    expect(deltaIdx).toBeLessThan(boundaryIdx) // ...and BEFORE the cursor boundary
+    expect(deltaIdx).toBeLessThan(boundaryIdx) // ...and before the boundary
     ws1.close()
     ws2.close()
   })
 
-  it("a fresh snapshot on one collection cannot advance the cursor past another collection's buffered delta", async () => {
+  it("a snapshot of one collection comes after another collection's queued delta", async () => {
     const room = `barrier-snap-${crypto.randomUUID()}`
     const ws1 = await openWs(`/slow/${room}`)
     const ws2 = await openWs(`/slow/${room}`)
@@ -103,10 +94,8 @@ describe("cursor barrier: pending deltas flush before any cursor-advancing frame
     // Buffered, unflushed files delta on ws1 (originating socket is ws2).
     send(ws2, { t: "mut", txId: "tx-f2", collection: "files", ops: [{ type: "insert", key: "y", cols: { id: "y", name: "img" } }] })
     await waitFor(() => f2.some((f) => f.t === "committed"))
-    const s2 = (f2.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
 
-    // A FRESH sub (no since) on messages snapshots at the current seq: its
-    // snap-end advances the cursor to >= S2, so the files delta must precede it.
+    // A sub with no token gets a snapshot as of the current seq.
     const before = f1.length
     send(ws1, { t: "sub", subId: "m1", collection: "messages" })
     await waitFor(() => f1.slice(before).some((f) => f.t === "snap-end" && f.sub === "m1"))

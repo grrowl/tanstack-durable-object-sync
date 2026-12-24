@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { recorder } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY: a transport must survive a reconnect attempt that fails to open — a
@@ -14,21 +15,6 @@ interface Recorder {
   events: Array<[string, ...Array<unknown>]>
   handler: SubHandler
 }
-function recorder(): Recorder {
-  const events: Array<[string, ...Array<unknown>]> = []
-  return {
-    events,
-    handler: {
-      onSnap: (k, r) => events.push(["snap", k, r]),
-      onSnapEnd: () => events.push(["snap-end"]),
-      onDelta: (op, k, c) => events.push(["d", op, k, c]),
-      onUptodate: () => events.push(["uptodate"]),
-      onReset: () => events.push(["reset"]),
-      onError: () => {},
-    },
-  }
-}
-
 async function waitFor(pred: () => boolean, timeoutMs = 5000): Promise<void> {
   const start = Date.now()
   while (!pred()) {
@@ -63,8 +49,7 @@ describe("transport reconnect recovery — failed open must not wedge the client
 
     await t.connect()
 
-    // Seed a row so initial snapshot carries a cursor > 0; otherwise
-    // resub(since=0) is (correctly) a fresh snapshot, not a catch-up.
+    // Seed a row so the snapshot holds something the catch-up must not send again.
     await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
       s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('seed','present')")
     })
@@ -72,7 +57,7 @@ describe("transport reconnect recovery — failed open must not wedge the client
     const { events, handler } = recorder()
     t.subscribe("s1", "messages", handler)
     await t.connect()
-    await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed; appliedSeq>0
+    await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed
     expect(events.some((e) => e[0] === "snap" && e[1] === "seed")).toBe(true)
     const before = events.length
 

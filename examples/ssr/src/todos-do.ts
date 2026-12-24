@@ -60,9 +60,8 @@ export class TodosDO extends SyncDurableObject<Env> {
         done INTEGER NOT NULL DEFAULT 0
       )`)
       this.registerSync(todosSchema)
-      // Seed AFTER registerSync so the rows flow through CDC and the first
-      // render gets a real (nonzero) resume cursor. Direct SQL is fine here:
-      // boot precedes any socket, so there is nothing to broadcast (ADR-0006).
+      // Direct SQL is fine here: boot precedes any socket, so there is nothing to
+      // broadcast (ADR-0006).
       this.sql.exec(`INSERT OR IGNORE INTO todos(id, text, done) VALUES
         ('seed-1', 'Server-render this list', 1),
         ('seed-2', 'Hydrate without a flash of empty', 0),

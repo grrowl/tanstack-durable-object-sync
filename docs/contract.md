@@ -22,13 +22,15 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
    without a time limit, on the socket or in a server render.
 2. A subscription whose snapshot or catch-up completed has held the rows of the object that match it, as
    of its token: the matching rows present, the others gone. A query with a limit has held its window.
+   Its rows were applied in one step, or not at all.
 3. Every change to a synced table has been logged, whatever statement made it (insert, update, delete,
    replace, a changed key), and its latest state has reached every live subscription it matches, as a
-   full row. Steps in between may have been skipped.
+   full row. Steps in between may have been skipped. A change the collection could not apply has ended
+   its live feed with an error.
 4. A subscription that resumed has converged to the object from its own token. What another subscription,
    a page, or a write receipt received has never counted for it.
 5. A subscription whose token could not prove its rows (another log id, a position past the head, a
-   position older than retention) has been given a fresh snapshot that replaced its rows, and the queries
+   position the log no longer reaches back to) has been given a fresh snapshot that replaced its rows, and the queries
    mounted on it have loaded again.
 6. A read the server could not serve has been answered with an error that names the request. An empty
    answer has always meant "no rows match".
@@ -61,7 +63,8 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 
 16. A rendered page has shown rows the object held during the render, each read authorized like a socket
     would be. The browser has then taken its own fresh snapshot (eager) or loaded its mounted queries
-    (on-demand). No position has crossed from the render to the browser.
+    (on-demand). Nothing has crossed from the render to the browser but rows, and for an eager collection
+    the fact that they were all of them.
 
 ## Who can see what
 
@@ -80,6 +83,7 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 ## Not promised
 
 - Integers above 2^53 in SQLite columns (workerd).
+- Changes that ALTER TABLE makes to existing rows. Touch the rows with a synced update after it.
 - Transactions across objects, per-row read rules, server-assigned ids.
 - Text order by locale on the server. Column-level patches (full rows are sent).
 - Protection of a `txId` from a party who already holds it. Ids are random and never sent to others.

@@ -9,6 +9,7 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY (issue #39 / ADR-0021, docs/contract.md line 10): an in-flight mut/call
@@ -22,10 +23,6 @@ import { answersHello } from "./hello.ts"
 //     sent write settles with ConnectionLostError: the outcome is unknown.
 
 const codec = createFrameCodec()
-
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   const start = Date.now()
@@ -90,7 +87,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
 
     fakes[0]!.emit("close", { code: 1006 })
     await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T1", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T1" } as ServerFrame) })
     await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -107,7 +104,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await waitFor(() => fakes.length === 1)
 
@@ -126,7 +123,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     expect(settled).toBe(false) // still pending — held for the dedup answer
 
     // The server's dedup replay answers committed → the promise resolves (no rollback).
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T2", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T2" } as ServerFrame) })
     await expect(outcome).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -145,7 +142,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await waitFor(() => fakes.length === 1)
 
@@ -172,7 +169,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     const p = t.sendMut(mut("T5", "a", "hi"))
     await waitFor(() => fakes[0]?.sent.some((f) => f.t === "mut") === true)
 
@@ -180,7 +177,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     t.unsubscribe("s1")
     await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
     expect(fakes[1]!.sent.map((f) => f.t)).toEqual(["mut"]) // and no sub without an owner
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T5", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T5" } as ServerFrame) })
     await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -199,7 +196,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
   it("rejects a CONCURRENT duplicate in-flight txId loud (never corrupts the first waiter)", async () => {
     const fake = makeFake()
     const t = new WebSocketTransport({ url: "wss://x", open: () => fake.ws, timeoutMs: 60_000 })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     const first = t.sendMut(mut("DUP", "a", "one"))
@@ -210,7 +207,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     expect((second as MutationRejectedError).code).toBe("DUPLICATE_TXID")
 
     // The FIRST waiter still settles from its receipt — not evicted by the second.
-    fake.emit("message", { data: codec.encode({ t: "committed", txId: "DUP", seq: "1" } as ServerFrame) })
+    fake.emit("message", { data: codec.encode({ t: "committed", txId: "DUP" } as ServerFrame) })
     await expect(first).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -301,7 +298,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // Fire the mutation. The server commits + records it, broadcasts the delta,
@@ -342,7 +339,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // FORBIDDEN body → the server records a rejection; the wrapper swallows it.

@@ -88,7 +88,7 @@ async function snapshotMembers(room: string, where: unknown): Promise<Array<stri
   ws.close()
   return frames
     .filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap")
-    .map((f) => f.key as string)
+    .map((f) => (f.row as { id: string }).id)
     .sort()
 }
 

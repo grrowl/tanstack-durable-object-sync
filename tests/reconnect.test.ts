@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { recorder } from "./handlers.ts"
 
 // WHY: when the socket drops, the client must transparently reconnect and
 // re-establish its subscriptions FROM its single applied cursor, so it receives
@@ -12,21 +13,6 @@ interface Recorder {
   events: Array<[string, ...Array<unknown>]>
   handler: SubHandler
 }
-function recorder(): Recorder {
-  const events: Array<[string, ...Array<unknown>]> = []
-  return {
-    events,
-    handler: {
-      onSnap: (k, r) => events.push(["snap", k, r]),
-      onSnapEnd: () => events.push(["snap-end"]),
-      onDelta: (op, k, c) => events.push(["d", op, k, c]),
-      onUptodate: () => events.push(["uptodate"]),
-      onReset: () => events.push(["reset"]),
-      onError: () => {},
-    },
-  }
-}
-
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   const start = Date.now()
   while (!pred()) {
@@ -54,8 +40,7 @@ describe("transport auto-reconnect + resubscribe (M7)", () => {
     })
     await t.connect()
 
-    // Seed a row first so the initial snapshot carries a cursor > 0; otherwise
-    // resub(since=0) is (correctly) a fresh snapshot, not a catch-up.
+    // Seed a row first so the snapshot holds something the catch-up must not send again.
     await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
       s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('seed','present')")
     })
@@ -63,7 +48,7 @@ describe("transport auto-reconnect + resubscribe (M7)", () => {
     const { events, handler } = recorder()
     t.subscribe("s1", "messages", handler)
     await t.connect()
-    await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed; appliedSeq>0
+    await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed
     expect(events.some((e) => e[0] === "snap" && e[1] === "seed")).toBe(true)
     const before = events.length
 
@@ -78,7 +63,7 @@ describe("transport auto-reconnect + resubscribe (M7)", () => {
       for (const sock of state.getWebSockets()) sock.close(1000, "drop")
     })
 
-    // After auto-reconnect + resub(since=appliedSeq), the missed insert arrives
+    // After auto-reconnect + a sub with its token, the missed insert arrives
     // as a catch-up delta — without a fresh snapshot.
     await waitFor(() => events.slice(before).some((e) => e[0] === "d" && e[2] === "missed"))
     expect(sockets.length).toBeGreaterThanOrEqual(2) // a new socket was opened

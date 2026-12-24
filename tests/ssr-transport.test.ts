@@ -8,8 +8,8 @@ import { SsrReadOnlyError, SsrSnapshotTransport, type SnapshotRead } from "../sr
 // browser runs — one code path, swapped at the transport seam — with one
 // snapshot read per subscription and no socket. These pin: eager preload
 // materializes the DO's rows; on-demand loadSubset works under a server-side
-// live query preload (the upstream SSR fixture's flagship pattern); the
-// render's cursor is the durable high-water mark; and any write during SSR
+// live query preload (the upstream SSR fixture's flagship pattern); a page with
+// a cursor is one read, so both halves see one moment; and any write during SSR
 // fails loud as the design error it is.
 
 interface Msg {
@@ -42,7 +42,7 @@ async function seed(room: string, rows: Array<[string, string]>): Promise<void> 
 }
 
 describe("SsrSnapshotTransport (server-side render path, ADR-0011 D2)", () => {
-  it("eager: preload materializes the DO's rows and a resumable cursor, no socket", async () => {
+  it("eager: preload materializes the DO's rows, no socket", async () => {
     const room = `ssrt-eager-${crypto.randomUUID()}`
     await seed(room, [
       ["a", "hi"],
@@ -57,7 +57,6 @@ describe("SsrSnapshotTransport (server-side render path, ADR-0011 D2)", () => {
 
     expect(messages.size).toBe(2)
     expect(messages.get("a")).toMatchObject({ id: "a", body: "hi" })
-    expect(BigInt(transport.appliedCursor)).toBeGreaterThan(0n) // dehydration exports this
   })
 
   it("on-demand: a server-side live query preload drives loadSubset through one read", async () => {
@@ -76,7 +75,6 @@ describe("SsrSnapshotTransport (server-side render path, ADR-0011 D2)", () => {
 
     expect(kept.get("a")).toMatchObject({ id: "a", body: "keep" })
     expect(kept.get("b")).toBeUndefined()
-    expect(BigInt(transport.appliedCursor)).toBeGreaterThan(0n)
   })
 
   it("rejects writes during SSR — read-only, fail loud", async () => {
@@ -110,7 +108,7 @@ async function exec(room: string, ...statements: Array<string>): Promise<void> {
 }
 
 type ReadReq = Parameters<SnapshotRead>[0]
-const isPage = (req: ReadReq): boolean => /"name":"(gt|lt)"/.test(JSON.stringify(req.where ?? null))
+const isPage = (req: ReadReq): boolean => req.cursor != null
 
 /** The real read, recorded; `before` runs ahead of each read (to write between reads). */
 function recorded(room: string, before?: (req: ReadReq, done: ReadonlyArray<ReadReq & { rows: number }>) => Promise<void>) {
@@ -256,33 +254,6 @@ describe("on-demand reads during SSR are answered", () => {
     expect(ids(top)).toEqual(["a", "b", "c", "d"])
   })
 
-  it("a row moved past the boundary between the ties read and the page read is written once", async () => {
-    // A render reads the two halves of a cursor request at two positions. `z`
-    // joins at the boundary value before the ties read and moves past it
-    // before the page read, so both return it; the page must not insert it
-    // twice (a duplicate sync insert fails the load).
-    const room = `ssrt-race-${crypto.randomUUID()}`
-    await seed(room, [
-      ["a", "b1"],
-      ["b", "b2"],
-      ["c", "b3"],
-    ])
-    const { transport } = recorded(room, async (req, done) => {
-      const where = JSON.stringify(req.where ?? null)
-      const tieReads = done.filter((r) => /"name":"eq"/.test(JSON.stringify(r.where ?? null))).length
-      if (!isPage(req) && where.includes('"eq"') && tieReads === 1) {
-        await exec(room, "INSERT INTO messages(id,body) VALUES('z','b3')") // before the cursor's ties read
-      }
-      if (isPage(req)) await exec(room, "UPDATE messages SET body='b5' WHERE id='z'")
-    })
-    const messages = onDemand(transport, true)
-    const top = createLiveQueryCollection((q) => q.from({ m: messages }).orderBy(({ m }) => m.body, lexical).limit(10))
-    await top.preload()
-    expect(top.status).toBe("ready")
-    // The first copy wins (the ties read); hydration's catch-up brings b5.
-    expect(top.toArray.map((r) => `${r.id}=${r.body}`)).toEqual(["a=b1", "b=b2", "c=b3", "z=b3"])
-  })
-
   it("a window that moves during the render loads its next rows", async () => {
     const room = `ssrt-window-${crypto.randomUUID()}`
     const rows = Array.from({ length: 20 }, (_, i) => String(i + 1).padStart(2, "0"))
@@ -304,118 +275,93 @@ describe("on-demand reads during SSR are answered", () => {
     expect(win.status).toBe("ready")
     expect(win.toArray.map((r) => r.body)).toEqual(rows.slice(10).reverse())
   })
+})
 
-  it("two collections on one transport export one cursor: the MIN across both", async () => {
-    const room = `ssrt-two-${crypto.randomUUID()}`
+// WHY: a render cannot call back a read it has sent. Its answer is from before the
+// query was released, and a row in it may be gone by now. Nothing keeps such a row
+// live, so the next query for the same rows must not get it.
+describe("a read that answers after its query was released", () => {
+  for (const arrives of ["before", "after"] as const) {
+    it(`brings no deleted row into the next query, which mounts ${arrives === "before" ? "after" : "before"} it arrives`, async () => {
+      const room = `ssrt-released-${crypto.randomUUID()}`
+      await seed(room, [["a", "keep"]])
+      const read = makeRead(room)
+      let first: (() => void) | undefined
+      let reads = 0
+      const transport = new SsrSnapshotTransport<Api>({
+        read: async (req) => {
+          const answer = await read(req)
+          if (++reads === 1) await new Promise<void>((r) => (first = r))
+          return answer
+        },
+      })
+      const messages = onDemand(transport)
+      const keep = () => createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "keep")))
+      const released = keep()
+      void released.preload().catch(() => {})
+      await expect.poll(() => first).toBeDefined()
+      await released.cleanup()
+      await exec(room, "DELETE FROM messages")
+
+      const next = keep()
+      if (arrives === "after") await next.preload()
+      first!()
+      await new Promise((r) => setTimeout(r, 20))
+      if (arrives === "before") await next.preload()
+      expect([next.status, ids(next), messages.size]).toEqual(["ready", [], 0])
+      expect(reads).toBe(2)
+    })
+  }
+
+  it("does not make an eager collection that was cleaned up pass for loaded", async () => {
+    // The page would tell the browser that an empty collection was loaded whole.
+    const room = `ssrt-cleaned-${crypto.randomUUID()}`
     await seed(room, [["a", "keep"]])
-    await exec(room, "INSERT INTO files(id,name) VALUES('f1','x')")
-    const transport = new SsrSnapshotTransport<Api>({ read: makeRead(room) })
+    const read = makeRead(room)
+    let answer: (() => void) | undefined
+    const transport = new SsrSnapshotTransport<Api>({
+      read: async (req) => {
+        const rows = await read(req)
+        await new Promise<void>((r) => (answer = r))
+        return rows
+      },
+    })
     const client = new DbClient()
     const messages = client.collection(
-      collectionOptions(doCollectionOptions({ transport, table: "messages", getKey: (r) => r.id, syncMode: "on-demand" }) as never) as never,
-    )
-    const files = client.collection(
-      collectionOptions(
-        doCollectionOptions({ transport, table: "files", getKey: (r) => r.id, syncMode: "on-demand" }) as never,
-      ) as never,
-    )
-    const kept = createLiveQueryCollection((q) => q.from({ m: messages as never }).where(({ m }: { m: Msg }) => eq(m.body, "keep")))
-    await kept.preload()
-    const first = transport.appliedCursor
-    await exec(room, "INSERT INTO files(id,name) VALUES('f2','x')") // the second read is at a later position
-    const named = createLiveQueryCollection((q) =>
-      q.from({ f: files as never }).where(({ f }: { f: FileRow }) => eq(f.name, "x")),
-    )
-    await named.preload()
-    expect((named.toArray as Array<FileRow>).map((r) => r.id).sort()).toEqual(["f1", "f2"])
-    const state = client.dehydrate()
-    expect(state.collections.map((c) => [c.collectionId, (c.syncMeta as { cursor: string }).cursor]).sort()).toEqual([
-      ["files", first],
-      ["messages", first],
-    ])
+      collectionOptions(doCollectionOptions({ transport, table: "messages", getKey: (r) => r.id }) as never) as never,
+    ) as unknown as { preload: () => Promise<void>; cleanup: () => Promise<void> }
+    void messages.preload().catch(() => {})
+    await expect.poll(() => answer).toBeDefined()
+    await messages.cleanup()
+    answer!()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(client.dehydrate().collections[0]).toMatchObject({ rows: [], syncMeta: undefined })
   })
 })
 
 // The transport alone: what each fetch shape asks the reader.
 describe("SsrSnapshotTransport.fetch", () => {
-  const none = () => {}
-  const handler = { onSnap: none, onSnapEnd: none, onDelta: none, onUptodate: none, onReset: none, onError: none }
-
-  it("answers a cursor-less fetch with one read; its position joins the render's min cursor", async () => {
+  it("a page is one read, with the request's own cursor, in a form that crosses RPC", async () => {
     const reads: Array<ReadReq> = []
-    const cursors = ["9", "5"] // the subscribe reads at 9, the fetch at 5
+    const rows = [{ id: "r", body: "keep" }]
     const transport = new SsrSnapshotTransport<Api>({
       read: async (req) => {
         reads.push(req)
-        return { rows: [{ id: `r${reads.length}`, body: "keep" }], cursor: cursors[reads.length - 1]! }
+        return { rows }
       },
     })
-    transport.subscribe("s", "messages", handler)
-    await new Promise((r) => setTimeout(r, 0))
-    expect(transport.appliedCursor).toBe("9")
-    const where = eq({ __ref: true } as never, "keep") // a class instance: must reach the reader clone-safe
-    const rows = await transport.fetch({ t: "fetch", fetchId: "f", collection: "messages", where: where as never, limit: 3 })
-    expect(rows).toEqual([{ id: "r2", body: "keep" }])
-    expect(reads[1]).toMatchObject({ collection: "messages", limit: 3 })
-    expect(Object.getPrototypeOf(reads[1]!.where)).toBe(Object.prototype)
-    // Its rows dehydrate with the rest, so the resume point must not be above
-    // the position they were read at (ADR-0011 D2/D3: MIN across reads).
-    expect(transport.appliedCursor).toBe("5")
-  })
-
-  it("answers a cursor fetch as the server does: the ties unbounded, then the page bounded; both join the MIN", async () => {
-    const reads: Array<ReadReq> = []
-    const cursors = ["7", "4"]
-    const transport = new SsrSnapshotTransport<Api>({
-      read: async (req) => {
-        reads.push(req)
-        return { rows: [{ id: `r${reads.length}`, body: "keep" }], cursor: cursors[reads.length - 1]! }
-      },
-    })
-    const w = { type: "func", name: "eq", args: [{ type: "ref", path: ["body"] }, { type: "val", value: "keep" }] }
-    const current = { type: "func", name: "eq", args: [{ type: "ref", path: ["id"] }, { type: "val", value: "m" }] }
-    const from = { type: "func", name: "gt", args: [{ type: "ref", path: ["id"] }, { type: "val", value: "m" }] }
+    const where = eq({ __ref: true } as never, "keep") // a class instance, which structured clone rejects
+    const cursor = { whereFrom: where, whereCurrent: where }
     const orderBy = [{ expression: { type: "ref", path: ["id"] }, compareOptions: { direction: "asc" } }]
-    const rows = await transport.fetch({
-      t: "fetch",
-      fetchId: "f",
-      collection: "messages",
-      where: w as never,
-      cursor: { whereFrom: from as never, whereCurrent: current as never },
-      orderBy: orderBy as never,
-      limit: 3,
-    })
-    expect(rows).toEqual([
-      { id: "r1", body: "keep" },
-      { id: "r2", body: "keep" },
-    ])
-    expect(reads).toEqual([
-      { collection: "messages", where: { type: "func", name: "and", args: [w, current] }, orderBy, limit: undefined },
-      { collection: "messages", where: { type: "func", name: "and", args: [w, from] }, orderBy, limit: 3 },
-    ])
-    expect(transport.appliedCursor).toBe("4")
-  })
-
-  it("refuses a cursor with a missing half, as the server does, and reads nothing", async () => {
-    // The server refuses it (`#handleFetch`, "malformed cursor"): the ties read
-    // would be an unbounded scan. A render refuses it loud, like any refused read.
-    let reads = 0
-    const transport = new SsrSnapshotTransport<Api>({
-      read: async () => {
-        reads++
-        return { rows: [{ id: "a", body: "keep" }], cursor: "1" }
-      },
-    })
-    const from = { type: "func", name: "gt", args: [{ type: "ref", path: ["id"] }, { type: "val", value: "m" }] }
-    for (const cursor of [{ whereFrom: from }, { whereCurrent: from }, {}]) {
-      const p = transport.fetch({ t: "fetch", fetchId: "f", collection: "messages", cursor: cursor as never, limit: 3 })
-      await expect(p).rejects.toThrow(/malformed cursor/)
+    expect(await transport.fetch({ t: "fetch", fetchId: "f", collection: "messages", where, cursor, orderBy, limit: 3 })).toEqual(rows)
+    expect(reads).toMatchObject([{ collection: "messages", orderBy, limit: 3 }])
+    for (const e of [reads[0]!.where, reads[0]!.cursor!.whereFrom, reads[0]!.cursor!.whereCurrent]) {
+      expect(Object.getPrototypeOf(e)).toBe(Object.prototype)
     }
-    expect(reads).toBe(0)
   })
 
   it("writes still fail loud", async () => {
-    const transport = new SsrSnapshotTransport<Api>({ read: async () => ({ rows: [], cursor: "1" }) })
+    const transport = new SsrSnapshotTransport<Api>({ read: async () => ({ rows: [] }) })
     await expect(transport.sendMut({ t: "mut", txId: "t", collection: "messages", ops: [] })).rejects.toThrow(SsrReadOnlyError)
   })
 

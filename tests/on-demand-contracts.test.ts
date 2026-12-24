@@ -473,7 +473,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
       subscribe: async (subId: string, _c: string, h: SubHandler) => {
         subs.push(subId)
         handlers.set(subId, h)
-        h.onSnapEnd()
+        h.onSnapshot([])
       },
       unsubscribe: (subId: string) => unsubs.push(subId),
       // A covered fetch is issued only once its watch is accepted (a microtask
@@ -492,18 +492,17 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     } as unknown as WebSocketTransport<TestApi>
     const adapter = doCollectionOptions({ transport, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" })
     const res = (adapter as unknown as { sync: { sync: (p: unknown) => OnDemand } }).sync.sync({
-      collection: { get: (k: string) => rows.get(k) },
-      begin: () => {},
+      begin: (o?: { snapshot?: boolean }) => {
+        if (!o?.snapshot) return
+        truncates++
+        rows.clear()
+      },
       write: (m: { type: string; value?: { id: string }; key?: string }) => {
         if (m.type === "delete") rows.delete(m.key!)
         else rows.set(m.value!.id, m.value)
       },
       commit: () => true,
       markReady: () => {},
-      truncate: () => {
-        truncates++
-        rows.clear()
-      },
     })
     const release = (): void => {
       const r = releaseFetch
@@ -569,6 +568,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     const ac2 = new AbortController()
     const cursor = { where: eqBody("x"), limit: 10, cursor: { whereFrom: eqBody("w"), whereCurrent: eqBody("x") }, signal: ac2.signal }
     const q = h.res.loadSubset(cursor)
+    await sleep(0)
     ac2.abort()
     h.releaseFetch()
     await q
@@ -660,7 +660,7 @@ describe("codex diff review: pinned fixes", () => {
       subscribe: async (subId: string, _c: string, h: SubHandler) => {
         subs.push(subId)
         handlers.set(subId, h)
-        h.onSnapEnd()
+        h.onSnapshot([])
       },
       unsubscribe: (subId: string) => unsubs.push(subId),
       fetch: () =>
@@ -675,18 +675,17 @@ describe("codex diff review: pinned fixes", () => {
     } as unknown as WebSocketTransport<TestApi>
     const adapter = doCollectionOptions({ transport, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" })
     const res = (adapter as unknown as { sync: { sync: (p: unknown) => OnDemand } }).sync.sync({
-      collection: { get: (k: string) => rows.get(k) },
-      begin: () => {},
+      begin: (o?: { snapshot?: boolean }) => {
+        if (!o?.snapshot) return
+        truncates++
+        rows.clear()
+      },
       write: (m: { type: string; value?: { id: string }; key?: string }) => {
         if (m.type === "delete") rows.delete(m.key!)
         else rows.set(m.value!.id, m.value)
       },
       commit: () => true,
       markReady: () => {},
-      truncate: () => {
-        truncates++
-        rows.clear()
-      },
     })
     const release = (): void => {
       const r = releaseFetch
@@ -705,8 +704,8 @@ describe("codex diff review: pinned fixes", () => {
     await h.res.loadSubset(y)
     const covered = h.res.loadSubset({ where: eqBody("x"), limit: 3 }) // a fetch, in flight
     const [sx, sy] = h.subs
-    h.handlers.get(sx!)!.onReset() // bootstrapped: below the retention floor
-    expect(h.truncates()).toBe(1)
+    h.handlers.get(sx!)!.onReset!() // bootstrapped: below the retention floor
+    expect(h.truncates()).toBe(2) // once when sync started, and now
     expect(h.unsubs.sort()).toEqual([sx, sy].sort()) // both retired: their trailing frames find no handler
     h.releaseFetch()
     await covered
@@ -731,8 +730,8 @@ describe("codex diff review: pinned fixes", () => {
     const h = harness([{ id: "cold", body: "x" }])
     await h.res.loadSubset({ where: eqBody("x"), limit: 1 }) // the watch
     const ac = new AbortController()
-    const a = { where: eqBody("x"), limit: 10, signal: ac.signal }
-    const b = { where: eqBody("x"), limit: 10 }
+    const a = { where: eqBody("x"), signal: ac.signal }
+    const b = { where: eqBody("x") }
     const pa = h.res.loadSubset(a)
     const pb = h.res.loadSubset(b) // identical request: shares a's fetch
     ac.abort()
@@ -759,7 +758,7 @@ describe("codex second review: pinned fixes", () => {
       subscribe: async (subId: string, _c: string, h: SubHandler, where?: unknown, _o?: unknown, limit?: number) => {
         subs.push(subId)
         handlers.set(subId, h)
-        if (snaps(where, limit)) h.onSnapEnd()
+        if (snaps(where, limit)) h.onSnapshot([])
       },
       unsubscribe: (subId: string) => unsubs.push(subId),
       fetch: async () => [],
@@ -768,12 +767,10 @@ describe("codex second review: pinned fixes", () => {
     } as unknown as WebSocketTransport<TestApi>
     const adapter = doCollectionOptions({ transport, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" })
     const res = (adapter as unknown as { sync: { sync: (p: unknown) => OnDemand } }).sync.sync({
-      collection: { get: () => undefined },
       begin: () => {},
       write: () => {},
       commit: () => true,
       markReady: () => {},
-      truncate: () => {},
     })
     return { subs, unsubs, handlers, res }
   }
@@ -784,7 +781,7 @@ describe("codex second review: pinned fixes", () => {
     await h.res.loadSubset({ where: x })
     const pending = h.res.loadSubset({ where: eqBody("y") }) // its own watch: x does not cover y
     expect(h.subs.length).toBe(2)
-    h.handlers.get(h.subs[0]!)!.onReset() // bootstrapped: below the retention floor -> truncate
+    h.handlers.get(h.subs[0]!)!.onReset!() // bootstrapped: below the retention floor -> truncate
     expect(await settledWithin(pending)).toBe(true)
   })
 
@@ -851,7 +848,7 @@ describe("codex third review: pinned fixes", () => {
           await sleep(10)
           return h.onError(fail)
         }
-        if (opts.snaps(where, limit)) h.onSnapEnd()
+        if (opts.snaps(where, limit)) h.onSnapshot([])
       },
       unsubscribe: (id: string) => unsubs.push(id),
       fetch: opts.fetch ?? (async () => []),
@@ -860,14 +857,12 @@ describe("codex third review: pinned fixes", () => {
     } as unknown as WebSocketTransport<TestApi>
     const adapter = doCollectionOptions({ transport, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" })
     const res = (adapter as unknown as { sync: { sync: (p: unknown) => OnDemand } }).sync.sync({
-      collection: { get: () => undefined },
       begin: () => {},
       write: (m: { type: string; value?: { id: string }; key?: string }) =>
         m.type === "delete" ? rows.delete(m.key!) : rows.add(m.value!.id),
       commit: () => receipt,
       markReady: () => {},
       fail: (e: unknown) => failed.push(e),
-      truncate: () => {},
     })
     return { subs, unsubs, rows, failed, handlers, res, setReceipt: (r: true | Promise<void>) => (receipt = r) }
   }
@@ -889,7 +884,7 @@ describe("codex third review: pinned fixes", () => {
           fail = rej
         }),
       )
-      h.handlers.get(h.subs[0]!)!.onReset() // below the floor: truncate, queued
+      h.handlers.get(h.subs[0]!)!.onReset!() // below the floor: truncate, queued
       expect(await outcome(orphan)).toBe("pending")
       if (outcomeOfTruncate === "applied") {
         apply()
@@ -912,15 +907,14 @@ describe("codex third review: pinned fixes", () => {
     expect(await outcome(waiter)).toBe("rejected: connect failed") // not left loading forever
   })
 
-  it("a watch that ends before its snapshot rejects its load, and takes only its own rows", async () => {
+  it("a watch that ends before its snapshot rejects its load, and the rows others hold stay", async () => {
     const h = harness({ snaps: (where) => where === x })
     const x = eqBody("x")
     await h.res.loadSubset({ where: x })
-    h.handlers.get(h.subs[0]!)!.onDelta("insert", "shared", { id: "shared" })
+    h.handlers.get(h.subs[0]!)!.onChanges([{ op: "insert", key: "shared", cols: { id: "shared" } }])
+    h.handlers.get(h.subs[0]!)!.onCommit!()
     const y = h.res.loadSubset({ where: eqBody("y") })
     const second = h.handlers.get(h.subs[1]!)!
-    second.onSnap("shared", { id: "shared" })
-    second.onSnap("partial", { id: "partial" })
     second.onError(new Error("timed out"))
     expect(await outcome(y)).toBe("rejected: timed out")
     expect([...h.rows]).toEqual(["shared"])
@@ -928,7 +922,7 @@ describe("codex third review: pinned fixes", () => {
 
     const again = h.res.loadSubset({ where: eqBody("y") })
     expect(h.subs.length).toBe(3) // the failed load is not shared with fresh demand
-    h.handlers.get(h.subs[2]!)!.onSnapEnd()
+    h.handlers.get(h.subs[2]!)!.onSnapshot([])
     expect(await outcome(again)).toBe("resolved")
   })
 

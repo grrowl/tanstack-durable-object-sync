@@ -1,11 +1,10 @@
 // The loader-preload SSR path: the route loader materializes the todos
 // collection on the request's DbClient and preloads it (one snapshot read from
-// the DO). routerWithDbClient dehydrates the normalized rows PLUS the resume
-// cursor (opaque syncMeta) into the router payload and hydrates the browser
-// client from it — data is present from the first (server) render, then the
-// WebSocket resumes from the dehydrated cursor and converges: catch-up applies
-// exactly what changed while the HTML was in flight, updates AND deletes.
-// Stale-while-revalidate, never a flash of empty.
+// the DO). routerWithDbClient dehydrates the rows into the router payload and
+// hydrates the browser client from it, so data is present from the first
+// (server) render. The browser then takes its own snapshot over the WebSocket,
+// which replaces the rendered rows in one step: updates AND deletes, and never a
+// flash of empty.
 
 import { useDbClient, useLiveQuery } from "@tanstack/react-db"
 import { createFileRoute } from "@tanstack/react-router"
@@ -14,7 +13,7 @@ import { todosCollection } from "../lib/todos.ts"
 
 export const Route = createFileRoute("/live-query")({
   loader: async ({ context }) => {
-    // Explicit collection preload → normalized rows + syncMeta dehydrate.
+    // Explicit collection preload → its rows dehydrate.
     // On client-side navigation this same line just awaits the live sync.
     await context.dbClient.collection(todosCollection).preload()
   },

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { initSchema, pruneChanges, readChangesSince } from "../src/server/changes.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
 // WHY: `_sync_changes` is bounded only by key-cardinality (compaction), so it
 // grows unbounded as keys accumulate. ADR-0009 adds age-based retention: prune
@@ -105,27 +105,26 @@ function collectUntil(ws: WebSocket, done: (f: ServerFrame) => boolean, timeoutM
 }
 
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))
-const committedSeq = (frames: Array<ServerFrame>, txId: string): string =>
-  (frames.find((f) => f.t === "committed" && f.txId === txId) as Extract<ServerFrame, { t: "committed" }>).seq
 const doFor = (room: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
 const settled = (f: ServerFrame): boolean => f.t === "snap-end" || f.t === "uptodate"
 const hasReset = (frames: Array<ServerFrame>, sub: string) => frames.some((f) => f.t === "reset" && f.sub === sub)
 const snapKeys = (frames: Array<ServerFrame>, sub: string) =>
-  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap" && f.sub === sub).map((f) => f.key)
+  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap" && f.sub === sub).map((f) => (f.row as { id: string }).id)
 
 describe("reconnect gate after retention prune (ADR-0009)", () => {
-  it("EMPTY changelog + stale since -> reset + full snapshot, never a silent up-to-date", async () => {
+  it("EMPTY changelog + stale token -> reset + full snapshot; a token at the head catches up", async () => {
     // The C5 edge: the log was pruned to empty, but the client carries a real
-    // cursor. It MUST be reset (and re-snapshotted), not told it's current —
-    // otherwise it keeps rows whose deletes were pruned away.
+    // token from before the end. It MUST be reset (and re-snapshotted), not told
+    // it's current, or it keeps rows whose deletes were pruned away. A token at the
+    // very end of the log has missed nothing, and still catches up.
     const room = "ret-empty"
     const ws = await openWs(room)
     send(ws, { t: "sub", subId: "s1", collection: "messages" })
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const c1 = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const cursor = committedSeq(c1, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const cursor = await head(doFor(room))
 
     // Simulate a retention prune that emptied the log (the row's age exceeded the
     // window). The `messages` table still holds 'a' — only the changelog is gone.
@@ -133,10 +132,15 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
       s.storage.sql.exec("DELETE FROM _sync_changes")
     })
 
-    send(ws, { t: "sub", subId: "s2", collection: "messages", since: cursor })
+    send(ws, { t: "sub", subId: "s2", collection: "messages", token: tokenAt(ws, String(BigInt(cursor) - 1n)) })
     const frames = await collectUntil(ws, settled)
     expect(hasReset(frames, "s2")).toBe(true) // reset, not catch-up
     expect(snapKeys(frames, "s2")).toContain("a") // full re-download follows
+    // The snapshot's own place is the head the emptied log still remembers.
+    expect(frames.at(-1)).toMatchObject({ t: "snap-end", seq: cursor })
+
+    send(ws, { t: "sub", subId: "s3", collection: "messages", token: tokenAt(ws, cursor) })
+    expect((await collectUntil(ws, settled)).map((f) => f.t)).toEqual(["uptodate"])
     ws.close()
   })
 
@@ -147,8 +151,8 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const ca = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const early = committedSeq(ca, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const early = await head(doFor(room))
     send(ws, { t: "mut", txId: "t2", collection: "messages", ops: [{ type: "insert", key: "b", cols: { id: "b", body: "2" } }] })
     await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t2")
     send(ws, { t: "mut", txId: "t3", collection: "messages", ops: [{ type: "insert", key: "c", cols: { id: "c", body: "3" } }] })
@@ -159,7 +163,7 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
       s.storage.sql.exec("DELETE FROM _sync_changes WHERE seq <= ?", Number(early) + 1)
     })
 
-    send(ws, { t: "sub", subId: "s2", collection: "messages", since: early })
+    send(ws, { t: "sub", subId: "s2", collection: "messages", token: tokenAt(ws, early) })
     const frames = await collectUntil(ws, settled)
     expect(hasReset(frames, "s2")).toBe(true)
     expect(snapKeys(frames, "s2").sort()).toEqual(["a", "b", "c"]) // full snapshot from the live table
@@ -173,8 +177,8 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const ca = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const sa = committedSeq(ca, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const sa = await head(doFor(room))
     send(ws, { t: "mut", txId: "t2", collection: "messages", ops: [{ type: "insert", key: "b", cols: { id: "b", body: "2" } }] })
     await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t2")
 
@@ -184,7 +188,7 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
       s.storage.sql.exec("DELETE FROM _sync_changes WHERE seq <= ?", Number(sa))
     })
 
-    send(ws, { t: "sub", subId: "s2", collection: "messages", since: sa })
+    send(ws, { t: "sub", subId: "s2", collection: "messages", token: tokenAt(ws, sa) })
     const frames = await collectUntil(ws, (f) => f.t === "uptodate")
     expect(hasReset(frames, "s2")).toBe(false) // catch-up, not reset
     expect(frames.some((f) => f.t === "snap" && f.sub === "s2")).toBe(false) // no re-snapshot

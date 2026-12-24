@@ -2,11 +2,11 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   defaultReconnectDelay,
-  type SubHandler,
   WebSocketTransport,
   type WebSocketLike,
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY (ADR-0016 §3, amendment 2026-11-17): the reconnect attempt counter used
@@ -30,10 +30,6 @@ async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   }
 }
 
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
-
 /** Make every later Date.now() read `ms` further on, so a socket opened before
  *  this call looks `ms` older when it closes. Call it BEFORE any waitFor whose
  *  start time must agree with the shifted clock. */
@@ -54,18 +50,12 @@ describe("a server that accepts, answers, then closes every time (real DO)", () 
     // with a non-terminal 1011, the shape of a handler that fails on every
     // resubscribe. Each answer triggers the close, so every connection dies
     // young and the loop never ends on its own.
-    const closeAfterAnswer = (): void => {
+    const closeAfterAnswer = (ev: MessageEvent): void => {
+      const { t } = codec.decode(ev.data as ArrayBuffer) as { t: string }
+      if (t !== "snap-end" && t !== "uptodate") return
       void runInDurableObject(stub, (_i, state) => {
         for (const sock of state.getWebSockets()) sock.close(1011, "handler failed")
       })
-    }
-    const answered: SubHandler = {
-      onSnap: () => {},
-      onSnapEnd: closeAfterAnswer,
-      onDelta: () => {},
-      onUptodate: closeAfterAnswer,
-      onReset: closeAfterAnswer,
-      onError: () => {},
     }
     const attempts: Array<number> = []
     let opens = 0
@@ -83,10 +73,11 @@ describe("a server that accepts, answers, then closes every time (real DO)", () 
         const ws = res.webSocket
         if (!ws) throw new Error("no webSocket")
         ws.accept()
+        ws.addEventListener("message", closeAfterAnswer)
         return ws as unknown as WebSocketLike
       },
     })
-    t.subscribe("s1", "messages", answered)
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // A fixed window. With growth the delays are 2, 4, 8, … 256 ms, so about
@@ -174,7 +165,7 @@ describe("what proves a connection healthy (ADR-0016 §3)", () => {
       delays.push(d)
       return d
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // Two young deaths build up the backoff: 5 ms, then 10 ms.
@@ -197,7 +188,7 @@ describe("what proves a connection healthy (ADR-0016 §3)", () => {
     // that resets earlier (say on the first frame) lets a server that closes
     // a little later than that loop at the first-attempt delay.
     const { t, attempts, fakes, dropYoung } = fakeTransport(() => 1)
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await dropYoung()
     ageOpenSocketsBy(HEALTHY_OPEN_MS - 1_000)
@@ -216,13 +207,13 @@ describe("demand during a backoff", () => {
     // connect) and fails. If each failure asked the policy, ordinary navigation
     // would use up a policy that gives up after N attempts in milliseconds.
     const { t, attempts, fakes, link } = fakeTransport(() => 60_000)
-    t.subscribe("q0", "messages", noopHandler())
+    t.subscribe("q0", "messages", silent())
     await t.connect()
     link.down = true
     fakes[0]!.emit("close", { code: 1006 })
     for (let i = 1; i <= 3; i++) {
       t.unsubscribe(`q${i - 1}`)
-      t.subscribe(`q${i}`, "messages", noopHandler())
+      t.subscribe(`q${i}`, "messages", silent())
       await expect(t.connect()).rejects.toThrow(/unreachable/)
     }
     expect(attempts).toEqual([1])
@@ -238,7 +229,7 @@ describe("every way a socket goes away is judged the same", () => {
     // up at attempt 3, a stale count would make the next session's first young
     // drop terminal.
     const { t, attempts, fakes, closed, dropYoung } = fakeTransport((attempt) => (attempt >= 3 ? null : 1))
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await dropYoung()
     await dropYoung()
@@ -247,7 +238,7 @@ describe("every way a socket goes away is judged the same", () => {
     t.unsubscribe("s1") // connected: a plain unsub frame
     ageOpenSocketsBy(3 * 3600_000)
     fakes[2]!.emit("close", { code: 1006 }) // zero subscriptions, lived 3 h
-    t.subscribe("s2", "messages", noopHandler())
+    t.subscribe("s2", "messages", silent())
     await t.connect()
     await dropYoung()
     expect(attempts).toEqual([1, 2, 1, 2])
@@ -260,7 +251,7 @@ describe("every way a socket goes away is judged the same", () => {
     // reset the count, an app that writes during a server loop would hold the
     // count at 1: the original bug by another door.
     const { t, attempts, fakes } = fakeTransport(() => 60_000)
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     fakes[0]!.emit("close", { code: 1011 }) // timer armed for 60 s
     await t.connect() // the demand-driven dial wins
@@ -270,28 +261,22 @@ describe("every way a socket goes away is judged the same", () => {
     t.close()
   })
 
-  it("a cursor-regress reconnect judges the socket it abandons", async () => {
-    // seedCursor below the applied cursor abandons the live socket
-    // (forceReconnect). That socket never reaches the close handler, so it is
-    // judged where it is abandoned: a young one leaves the count alone, a
-    // healthy one resets it.
+  it("a socket abandoned over a frame it could not read is judged like one that closed", async () => {
+    // Such a socket never reaches the close handler, so it is judged where it is
+    // abandoned: a young one leaves the count alone, a healthy one resets it.
     const { t, attempts, fakes, dropYoung } = fakeTransport(() => 1)
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await dropYoung()
     await dropYoung()
-    fakes[2]!.emit("message", { data: codec.encode({ t: "snap-end", sub: "s1", seq: "5" }) })
-    t.seedCursor("3") // young socket abandoned
+    const garbled = { data: new Uint8Array([0xc1]).buffer }
+    fakes[2]!.emit("message", garbled) // young socket abandoned
     await waitFor(() => fakes.length === 4)
-    await dropYoung()
     expect(attempts).toEqual([1, 2, 3])
 
-    fakes[4]!.emit("message", { data: codec.encode({ t: "snap-end", sub: "s1", seq: "5" }) })
     ageOpenSocketsBy(HEALTHY_OPEN_MS)
-    t.seedCursor("2") // healthy socket abandoned
-    await waitFor(() => fakes.length === 6)
-    fakes[5]!.emit("close", { code: 1011 })
-    await waitFor(() => fakes.length === 7)
+    fakes[3]!.emit("message", garbled) // healthy socket abandoned
+    await waitFor(() => fakes.length === 5)
     expect(attempts).toEqual([1, 2, 3, 1])
     t.close()
   })

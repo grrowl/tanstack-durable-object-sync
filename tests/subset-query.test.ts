@@ -43,7 +43,7 @@ async function seed(room: string, values: Array<[string, string]>): Promise<void
 }
 
 const snapKeys = (frames: Array<ServerFrame>): Array<unknown> =>
-  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap").map((s) => s.key)
+  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap").map((s) => (s.row as { id: string }).id)
 
 describe("subset shaping pushed into SQLite (M6)", () => {
   it("orders the snapshot by a column", async () => {

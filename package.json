@@ -64,6 +64,12 @@
     "@cloudflare/vitest-pool-workers": "0.18.7",
     "@cloudflare/workers-types": "^4.20260518.1",
     "@tanstack/db": "^1.0.0-rc.1.10",
+    "@tanstack/react-db": "^1.0.0-rc.1.10",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.7",
     "vitest": "4.1.10",
     "wrangler": "^4"

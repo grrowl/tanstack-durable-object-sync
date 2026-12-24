@@ -2,7 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, MutOp, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello } from "./hello.ts"
 
 // WHY: a resent txId must get its STORED outcome (exactly-once, ADR-0002 C5), so
 // every per-tx rejection runs after the dedup lookup (ADR-0025, amended). The
@@ -60,6 +60,7 @@ describe("dedup lookup runs before the per-mutation op limit (ADR-0025 amendment
     const ws = await openWs(`/sync/${room}`)
     const first = await mut(ws, "dbl-a1", inserts("a1", "a2"))
     expect(first.t).toBe("committed")
+    const before = await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))
 
     // Stand-in for a deploy that lowers the limit over the same storage: the
     // limit is a construction-time field, and the dedup table lives in SQLite,
@@ -70,7 +71,8 @@ describe("dedup lookup runs before the per-mutation op limit (ADR-0025 amendment
     })
 
     const again = await mut(ws, "dbl-a1", inserts("a1", "a2"))
-    expect(again).toMatchObject({ t: "committed", txId: "dbl-a1", seq: (first as { seq: string }).seq })
+    expect(again).toMatchObject({ t: "committed", txId: "dbl-a1" })
+    expect(await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))).toBe(before) // answered, not run again
     expect(await rowIds(env.SYNC_DO, room)).toEqual(["a1", "a2"])
 
     // The lowered limit does apply to a NEW txId: it is a real limit, not a no-op.
@@ -105,9 +107,11 @@ describe("dedup lookup runs before the per-mutation op limit (ADR-0025 amendment
     const ws = await openWs(`/limits/${room}`)
     const first = await mut(ws, "dbl-b1", inserts("b1"))
     expect(first.t).toBe("committed")
+    const before = await head(env.LIMITS_DO.get(env.LIMITS_DO.idFromName(room)))
 
     const again = await mut(ws, "dbl-b1", inserts("b2", "b3", "b4"))
-    expect(again).toMatchObject({ t: "committed", txId: "dbl-b1", seq: (first as { seq: string }).seq })
+    expect(again).toMatchObject({ t: "committed", txId: "dbl-b1" })
+    expect(await head(env.LIMITS_DO.get(env.LIMITS_DO.idFromName(room)))).toBe(before) // answered, not run again
     expect(await rowIds(env.LIMITS_DO, room)).toEqual(["b1"])
     ws.close()
   })

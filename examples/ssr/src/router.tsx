@@ -1,8 +1,8 @@
 // The SSR seam (ADR-0011 D2), wired the released way: one DbClient per server
 // request / per browser tab, handed to the router via context and
 // `routerWithDbClient` — which wraps the app in DbProvider, dehydrates the
-// server client into the router payload (rows + our resume cursor as opaque
-// syncMeta), hydrates the browser client from it, and streams late Suspense
+// server client into the router payload (rows, and nothing about a position),
+// hydrates the browser client from it, and streams late Suspense
 // query results. The only app-specific part is the transport dependency: a
 // snapshot read against the DO on the server, a WebSocket in the browser.
 

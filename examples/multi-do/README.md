@@ -35,9 +35,8 @@ There is **no muxed connection**. The Worker routes straight into each DO:
 everything else     → ASSETS (index.html + client.js)
 ```
 
-A DO's sync stream is a single ordered WebSocket with one client cursor
-(ADR-0002). That invariant is **per DO** — so two DOs means two transports, each
-the ordered stream for exactly one DO:
+A DO's sync stream is one ordered WebSocket. Each DO has its own log, so two DOs
+means two transports, each the ordered stream for exactly one DO:
 
 ```ts
 const roomTransport  = new WebSocketTransport<RoomApi>({ url: ".../rooms/lobby/sync?user=…" })

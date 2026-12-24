@@ -1,10 +1,11 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
-import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
+import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { GatedApi, GatedTestDO } from "./test-worker.ts"
-import { sayHello } from "./hello.ts"
+import { silent } from "./handlers.ts"
+import { head, sayHello } from "./hello.ts"
 
 // WHY: a txId runs its handler at most once, even when a second frame for it
 // arrives while the first is still in flight (ADR-0025 amendment). `authorize`
@@ -103,7 +104,8 @@ describe("an in-flight txId runs once; a duplicate replays its outcome (ADR-0025
 
     const [a, b] = await Promise.all([r1, r2])
     expect(a).toMatchObject({ t: "committed", txId: "T" })
-    expect(b).toMatchObject({ t: "committed", txId: "T", seq: (a as { seq: string }).seq })
+    expect(b).toMatchObject({ t: "committed", txId: "T" })
+    expect(await head(stub(room))).toBe("1") // one insert
     const rows = await runInDurableObject(stub(room), (_i, s) => Array.from(s.storage.sql.exec("SELECT id FROM gated")))
     expect(rows).toEqual([{ id: "row" }])
     ws1.close()
@@ -272,10 +274,6 @@ describe("a replayed committed flushes the socket's pending deltas first (ADR-00
 
 // --- Full stack: the real transport's hold-and-replay (ADR-0021) -----------
 
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
-
 describe("hold-and-replay across a drop mid-authorize (ADR-0021 × ADR-0025 amendment)", () => {
   it("the replayed mut resolves committed, never a rollback of the write that committed", async () => {
     const room = "ift-client"
@@ -303,7 +301,7 @@ describe("hold-and-replay across a drop mid-authorize (ADR-0021 × ADR-0025 amen
       },
     })
     await t.connect()
-    await t.subscribe("s1", "gated", noopHandler()) // hold-and-replay needs a live sub
+    await t.subscribe("s1", "gated", silent()) // hold-and-replay needs a live sub
 
     const outcome = t.sendMut(gatedInsert("TX", "row", "g-client") as Extract<ClientFrame, { t: "mut" }>).then(
       (v) => ({ ok: true as const, v }),

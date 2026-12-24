@@ -7,7 +7,7 @@ import { MutationRejectedError, WebSocketTransport, type WebSocketLike } from ".
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, MutOp, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello } from "./hello.ts"
 
 // WHY: a `mut` op's key is the row's pk, and the pk is client-supplied TEXT
 // (ADR-0001 D9 / 0007). `""` is never a real row identity, so the server refuses
@@ -176,11 +176,13 @@ describe("empty op key (ADR-0025)", () => {
     send(ws, { t: "mut", txId: "eok-d1", collection: "messages", ops: [{ type: "insert", key: "k1", cols: { id: "k1", body: "v" } }] })
     const first = (await collectUntil(ws, receipt)).at(-1)!
     expect(first.t).toBe("committed")
+    const before = await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))
 
     // Same txId, now with an empty key: the stored outcome wins (exactly-once).
     send(ws, { t: "mut", txId: "eok-d1", collection: "messages", ops: [{ type: "delete", key: "" }] })
     const again = (await collectUntil(ws, receipt)).at(-1)!
-    expect(again).toMatchObject({ t: "committed", txId: "eok-d1", seq: (first as { seq: string }).seq })
+    expect(again).toMatchObject({ t: "committed", txId: "eok-d1" })
+    expect(await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))).toBe(before) // answered, not run again
     expect((await snapshot(room)).rows).toEqual([{ id: "k1", body: "v" }])
     ws.close()
   })

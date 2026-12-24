@@ -64,7 +64,7 @@ const seenIds = (stub: DurableObjectStub): Promise<string[]> =>
 const seedExpired = (stub: DurableObjectStub, txId: string): Promise<void> =>
   runInDurableObject(stub, (_i, state) => {
     state.storage.sql.exec(
-      "INSERT INTO _sync_seen_tx(tx_id,ok,cursor,error,error_code,result,ts) VALUES(?,0,NULL,'old',NULL,NULL,?)",
+      "INSERT INTO _sync_seen_tx(tx_id,ok,error,error_code,result,ts) VALUES(?,0,'old',NULL,NULL,?)",
       txId,
       Date.now() - 2 * HOUR,
     )
