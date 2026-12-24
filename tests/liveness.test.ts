@@ -246,7 +246,7 @@ describe("a write made with no connection", () => {
     const start = Date.now()
     const e = await caught(t.sendMut(mut("w")))
     expect(e).not.toBeInstanceOf(ConnectionLostError)
-    expect(e.message).toBe("write 'w' had no answer within 80 ms (not connected: offline)")
+    expect(e.message).toBe("write 'w' had no answer within 80 ms (not connected: offline); it was never sent")
     expect(Date.now() - start).toBeLessThan(500)
     const { dials } = link
     await sleep(40)

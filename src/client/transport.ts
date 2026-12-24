@@ -236,6 +236,9 @@ interface Write {
   resolve: (r: { result?: unknown }) => void
   reject: (e: unknown) => void
   timer: ReturnType<typeof setTimeout>
+  /** Its time limit on the wall clock, which goes on while a page is suspended. The
+   *  timer can run late then, so every send checks this first. */
+  deadline: number
   /** The log it was first sent to; null while unsent. The server's dedup of the
    *  txId lives in that log, so a resend is safe there and nowhere else. */
   logId: string | null
@@ -702,22 +705,32 @@ export class WebSocketTransport<Api = unknown> {
       throw new MutationRejectedError(`txId already in flight: ${txId}`, "DUPLICATE_TXID")
     }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const unsent = take(this.writes, txId)?.logId === null
-        const limit = this.timeLimit(`write '${txId}'`)
-        reject(unsent ? limit : new ConnectionLostError(`${limit.message}; outcome unknown`, txId, { cause: limit.cause }))
-      }, this.timeoutMs)
-      const w: Write = { frame: encoded, resolve, reject, timer, logId: null }
+      const timer = setTimeout(() => this.expireWrite(txId), this.timeoutMs)
+      const w: Write = { frame: encoded, resolve, reject, timer, deadline: Date.now() + this.timeoutMs, logId: null }
       this.writes.set(txId, w)
       if (this.ws) this.sendWrite(txId, w)
       else void this.dial()
     })
   }
 
+  /** A write is over its time limit: its timer says so, or the send that came first. */
+  private expireWrite(txId: string): void {
+    const w = take(this.writes, txId)
+    if (!w) return
+    const { message, cause } = this.timeLimit(`write '${txId}'`)
+    w.reject(
+      w.logId === null
+        ? new Error(`${message}; it was never sent`, { cause })
+        : new ConnectionLostError(`${message}; outcome unknown`, txId, { cause }),
+    )
+  }
+
   /** Send a write, or send it again after a drop: the server's dedup answers a
    *  txId it has seen with the recorded outcome (ADR-0021). That record is part
-   *  of the log, so in another log the write would run a second time. */
+   *  of the log, so in another log the write would run a second time. The record is
+   *  also kept for a limited time, so a write over its own limit is not sent. */
   private sendWrite(txId: string, w: Write): void {
+    if (Date.now() > w.deadline) return this.expireWrite(txId)
     if (w.logId !== null && w.logId !== this.logId) {
       take(this.writes, txId)
       return w.reject(new ConnectionLostError("the server's log changed while the write was in flight; outcome unknown", txId))

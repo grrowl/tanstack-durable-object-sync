@@ -68,8 +68,9 @@ Before 1.0, the public API changed between 0.x releases.
   `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
   nothing, and `Transport` no longer has `connect()`.
 - **An eager collection's `where` is refused if the server would match other rows than the
-  client.** This is new for a `like` pattern with a `_`, and for a comparison with a `Date`, a
-  boolean, `NaN` or bytes. Compare with a string or a number instead.
+  client.** This is new for a `like` pattern with a `_`, for a comparison with a `Date`, a
+  boolean, `NaN` or bytes, and for an `in` list with bytes. Compare with a string or a number
+  instead.
 - **`like` on a host with its own base class needs `configure({ caseSensitiveLike: true })`.**
   Without it a query that uses `like` is refused, because SQLite ignores case there.
 - **An index with its own collation no longer serves a synced query.** Every column is
@@ -92,7 +93,8 @@ Before 1.0, the public API changed between 0.x releases.
 - **`readSyncSnapshot` takes a `cursor`** and answers the whole page as of one moment. A render
   used to read such a page in two parts, and a row could move between them.
 - **`ReadRejectedError`**, and the types `ReadErrorCode` and `RowChange`.
-- **`docs/contract.md`**, the list of what this library promises. Each line has a test.
+- **`docs/contract.md`**, the list of what this library promises. Each line has a test. It is
+  in the npm package too.
 
 ### Fixed
 
@@ -111,6 +113,10 @@ Before 1.0, the public API changed between 0.x releases.
 - **A write made while offline waits for the connection.** It used to fail with the next failed
   dial, about a second later. Now it is sent as soon as there is a connection, and fails only
   at its time limit.
+- **A write is never sent after its time limit.** After a suspended tab or a busy main thread, a
+  write that was already over its limit could be sent, or sent again. If its receipt had
+  expired by then, a "clear the room" ran twice. Now it fails: with `ConnectionLostError` if
+  it was sent before, else with a plain `Error` that says it was never sent.
 - **The client reconnects at once when the browser comes back online**, also in the middle of a
   long backoff.
 - **A first load waits out a short outage.** A failed first dial used to fail the collection
@@ -160,6 +166,7 @@ Before 1.0, the public API changed between 0.x releases.
   - `like` matched numbers and bytes as if they were text;
   - `eq` found the text `"1.0"` for the number 1, and the number 1 for the text `"1"`;
   - a `Date`, a boolean or `NaN` to compare with became another value;
+  - bytes in an `in` list matched nothing;
   - a column with `COLLATE NOCASE` or `RTRIM` was compared and sorted by that collation;
   - `like` ignored case on a host with its own base class.
 - **A reconnect after the change log was emptied by its age limit** no longer loads everything

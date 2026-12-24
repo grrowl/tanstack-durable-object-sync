@@ -42,6 +42,7 @@
   "files": [
     "dist",
     "src",
+    "docs/contract.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -52,7 +53,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "smoke:pack": "node scripts/pack-smoke.mjs",
-    "prepublishOnly": "npm run build"
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.0.0"

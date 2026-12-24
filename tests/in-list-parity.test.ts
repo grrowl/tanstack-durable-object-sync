@@ -13,8 +13,8 @@ import { sayHello } from "./hello.ts"
 // to a different SQL form; this pins that the form agrees with the evaluator
 // for every kind of value the floor admits in a list, at sizes below, at, above
 // the limit and at a few thousand, against columns of every affinity. A value
-// that can equal nothing a stored row holds (a boolean, a bigint, bytes, an
-// object) is dropped, and a Date matches by its time value, as the evaluator
+// that can equal nothing a stored row holds (a boolean, a bigint, an
+// object) is dropped, bytes are refused, and a Date matches by its time value, as the evaluator
 // compares it. (ADR-0013 amendment 2026-11-17.)
 
 const ref = (col: string): unknown => ({ type: "ref", path: [col] })
@@ -47,8 +47,8 @@ const LISTS: Record<string, Array<unknown>> = {
   "only null": [null],
   "null, undefined and NaN beside values": [null, "a", undefined, NaN, 5],
   "only NaN": [NaN],
-  "kinds no row holds, beside values": [true, false, 10n, 5n, new Uint8Array([1]), { a: 1 }, [1], ["a"], "a", 5],
-  "only kinds no row holds": [true, 1n, new Uint8Array([1]), {}],
+  "kinds no row holds, beside values": [true, false, 10n, 5n, { a: 1 }, [1], ["a"], "a", 5],
+  "only kinds no row holds": [true, 1n, {}],
   "Dates": [new Date(5), new Date(-7), new Date(1.5)],
   "an invalid Date beside values": [new Date(NaN), "a", new Date(0)],
   "mixed kinds": [1, "1", "abc", 1.5, 5],

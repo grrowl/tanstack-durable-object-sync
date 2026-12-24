@@ -221,9 +221,8 @@ export function doCollectionOptions(opts: {
       // one entry in each holding watch's `rows`. Every frame is O(1) bookkeeping.
       interface Watch {
         subId: string
-        where: unknown
-        /** Encoded top-level conjuncts of `where`: the watch covers any request
-         *  whose conjuncts include all of them. */
+        /** Encoded top-level conjuncts of its `where`, none for no filter: the watch
+         *  covers any request whose conjuncts include all of them. */
         conjunctKeys: Array<string>
         pins: number
         /** Its first snapshot arrived: the DO accepted it. */
@@ -362,18 +361,14 @@ export function doCollectionOptions(opts: {
         transport.unsubscribe(w.subId)
         dropHolds(w)
       }
-      const conjunctKeys = (where: unknown): Array<string> => conjuncts(where).map((c) => codecEncode(c ?? null))
-      /** A watch that keeps every row of `where` live: unfiltered, or every
-       *  conjunct of its predicate is a conjunct of `where` (so `where` implies it). Upstream's boundary-tie requests are
+      const conjunctKeys = (where: unknown): Array<string> => (where == null ? [] : conjuncts(where).map((c) => codecEncode(c)))
+      /** A watch that keeps every row of `where` live: every conjunct of its
+       *  predicate is a conjunct of `where` (so `where` implies it). Upstream's boundary-tie requests are
        *  `and(subscriptionWhere, tie)`; a subscription `where` may itself be an
        *  `and`. The DO may not have accepted it yet: the caller waits for it. */
       const findCover = (where: unknown): Watch | null => {
-        let keys: Set<string> | null = null
-        for (const w of watches) {
-          if (w.where == null) return w
-          keys ??= new Set(conjunctKeys(where))
-          if (w.conjunctKeys.every((k) => keys!.has(k))) return w
-        }
+        const keys = new Set(conjunctKeys(where))
+        for (const w of watches) if (w.conjunctKeys.every((k) => keys.has(k))) return w
         return null
       }
       /** One page of rows that `w` keeps live, once the DO has accepted `w`. Installs
@@ -416,7 +411,6 @@ export function doCollectionOptions(opts: {
         accepted.catch(() => {}) // observed by covered requests, if any
         const w: Watch = {
           subId: `${table}#${++subSeq}`, // fresh per watch: a released sub's late frames find no handler
-          where: o.where,
           conjunctKeys: conjunctKeys(o.where),
           pins: 1,
           bootstrapped: false,
