@@ -283,13 +283,13 @@ describe("release and reload (upstream: 'support a release/load gap')", () => {
     gate.hold = true
     const q1 = mk()
     void q1.preload().catch(() => {})
-    await sleep(30) // q1's snapshot {m00,m01,m02} is now queued at the client
+    await waitFor(() => gate.queue.length === 4) // q1's snapshot {m00,m01,m02} and its snap-end are queued at the client
     await q1.cleanup()
-    await sleep(30) // the DO has processed the unsub
+    await expect.poll(() => serverSubCount(r)).toBe(0) // the DO has processed the unsub
     await serverExec(r, "DELETE FROM messages WHERE id = ?", "m01")
     const q2 = mk()
     const ready = q2.preload()
-    await sleep(30) // q2's snapshot {m00,m02} is queued behind q1's
+    await waitFor(() => gate.queue.length === 7) // q2's snapshot {m00,m02} is queued behind q1's
     gate.hold = false
     for (const deliver of gate.queue.splice(0)) deliver()
     await ready
@@ -390,7 +390,7 @@ describe("more ownership edges", () => {
     const tx = messages.update("m00", (d) => {
       d.body = "x2" // still inside the subset: only the release can remove it
     })
-    await sleep(30) // the DO committed it; its `committed` is held
+    await waitFor(() => gate.queue.length === 1) // the DO committed it; its `committed` is held
     await q.cleanup() // released while the write is in flight
     await sleep(20)
     expect(messages.get("m00")).toMatchObject({ body: "x2" }) // the overlay still shows it
@@ -433,13 +433,15 @@ describe("more ownership edges", () => {
     await t.connect()
     gate.hold = true
     const tx = messages.insert({ id: "w", body: "w" }) // persisting until `committed` is released
-    await sleep(20)
+    await waitFor(() => gate.queue.length === 1)
     const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => eq(m.body, "x")))
     let visibleAtSettle: boolean | null = null
     const loaded = q.preload().then(() => {
       visibleAtSettle = messages.get("m00") !== undefined && messages.get("m01") !== undefined
     })
-    await sleep(60) // the snapshot has arrived and its commit is queued
+    // The snapshot has arrived and its commit is queued: a page asked for after it has come.
+    await expect.poll(() => serverSubCount(r)).toBe(1)
+    await t.fetch({ t: "fetch", fetchId: "after-the-snapshot", collection: "messages" })
     gate.hold = false
     for (const deliver of gate.queue.splice(0)) deliver()
     await tx.when("settled")
@@ -612,12 +614,12 @@ describe("codex diff review: pinned fixes", () => {
     gate.hold = true
     const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => gt(m.body, "")))
     void q.preload().catch(() => {})
-    await sleep(30) // snap m00, snap m01, snap m02, snap-end are held
+    await waitFor(() => gate.queue.length === 4) // snap m00, snap m01, snap m02, snap-end are held
     deliverFirst(gate, 2) // m00 and m01 arrive; the rest is lost
     gate.hold = true
     await serverExec(r, "DELETE FROM messages WHERE id = ?", "m01")
-    await sleep(10)
-    gate.queue.length = 0 // its delta dies with the socket
+    await waitFor(() => gate.queue.length === 2)
+    gate.queue.length = 0 // its delta and the boundary die with the socket
     gate.hold = false
     await dropSocket(r)
     await waitFor(() => q.size === 2)

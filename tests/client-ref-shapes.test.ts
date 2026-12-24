@@ -309,23 +309,34 @@ describe("a rewritten request is shared and released", () => {
   const serverSubs = (r: string): Promise<number> =>
     runInDurableObject(stubFor(r), (_i, s) => Number(Array.from(s.storage.sql.exec("SELECT count(*) AS c FROM _sync_subs"))[0]!.c))
 
+  // The server handles the frames of one socket in order, so once it has answered this
+  // call it has handled every frame sent before it.
+  const roundTrip = (t: WebSocketTransport<TestApi>): Promise<unknown> => t.sendCall("echo", null)
+  const reads = (wire: Array<Record<string, unknown>>) => wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)
+
   it("its first load is one sub and nothing else, and the release empties the collection and the server", async () => {
     const r = `refrel-${crypto.randomUUID()}`
     await seed(r)
     const wire: Array<Record<string, unknown>> = []
+    const asked: Array<string> = []
     const t = transportFor(r, wire)
-    const messages = onDemand(t, "messages", [])
+    const messages = onDemand(t, "messages", asked)
     const lq = createLiveQueryCollection({ startSync: true, query: nested("asc")(messages) })
     const local = await oracle(r, nested("asc") as Build)
     await lq.preload()
     await waitFor(() => rowsOf(lq) === rowsOf(local))
-    await sleep(50)
-    // Core also asks for the boundary ties, with a `where` on the nested path. Widened, that is the request already held: no frame.
-    expect(wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)).toEqual(["sub"])
+    await roundTrip(t)
+    expect(reads(wire)).toEqual(["sub"])
+    // A window that grows makes core ask for the boundary ties, with a `where` on the
+    // nested path. Widened, that is the request already held: no frame.
+    await setWindow(lq, 4)
+    await waitFor(() => asked.includes("messages where body.length"))
+    await roundTrip(t)
+    expect(reads(wire)).toEqual(["sub"])
     await lq.cleanup()
     await waitFor(() => messages.size === 0)
     await waitFor(() => wire.some((f) => f.t === "unsub"))
-    await sleep(50)
+    await roundTrip(t)
     expect(await serverSubs(r)).toBe(0)
     t.close()
   })
@@ -344,9 +355,9 @@ describe("a rewritten request is shared and released", () => {
     await setWindow(local, 4)
     await setWindow(lq, 4)
     await waitFor(() => rowsOf(lq) === rowsOf(local))
-    await sleep(50)
-    expect(asked.some((a) => a.includes(" cursor "))).toBe(true)
-    expect(wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)).toEqual(["sub"])
+    await waitFor(() => asked.some((a) => a.includes(" cursor ")))
+    await roundTrip(t)
+    expect(reads(wire)).toEqual(["sub"])
     t.close()
   })
 
@@ -360,16 +371,17 @@ describe("a rewritten request is shared and released", () => {
     const desc = createLiveQueryCollection({ startSync: true, query: nested("desc")(messages) })
     await Promise.all([asc.preload(), desc.preload()])
     await waitFor(() => asc.size === 2 && desc.size === 2)
-    await sleep(50)
+    await roundTrip(t)
     // Both are rewritten to the same request: one acquisition, one sub, no fetch.
-    expect(wire.filter((f) => f.t === "sub" || f.t === "fetch").map((f) => f.t)).toEqual(["sub"])
+    expect(reads(wire)).toEqual(["sub"])
     await asc.cleanup()
-    await sleep(50)
+    await roundTrip(t)
     expect(desc.size).toBe(2) // the other owner still holds the shared load
+    expect(wire.some((f) => f.t === "unsub")).toBe(false)
     await desc.cleanup()
     await waitFor(() => messages.size === 0)
     await waitFor(() => wire.some((f) => f.t === "unsub"))
-    await sleep(50)
+    await roundTrip(t)
     expect(await serverSubs(r)).toBe(0)
     t.close()
   })

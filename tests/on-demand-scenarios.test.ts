@@ -46,6 +46,8 @@ const dropSocket = (r: string) =>
 interface Gate {
   hold: boolean
   queue: Array<() => void>
+  /** The type of every frame that was held. */
+  held?: Array<string>
   /** Hold only frames of these types (default: every frame). */
   only?: ReadonlyArray<string>
 }
@@ -73,9 +75,10 @@ function transportFor(
         addEventListener: (type, fn) => {
           if (type !== "message") return ws.addEventListener(type as never, fn as never)
           ws.addEventListener("message", (ev) => {
-            const held = gate.hold && (!gate.only || gate.only.includes(codec.decode(ev.data as ArrayBuffer).t))
-            if (held) gate.queue.push(() => fn(ev as never))
-            else fn(ev as never)
+            const { t } = codec.decode(ev.data as ArrayBuffer)
+            if (!gate.hold || (gate.only && !gate.only.includes(t))) return fn(ev as never)
+            gate.queue.push(() => fn(ev as never))
+            gate.held?.push(t)
           })
         },
         removeEventListener: () => {},
@@ -194,7 +197,7 @@ describe("offset windows through a real live query", () => {
       // + limit, `requestKey`). Pre-fix page 2 shared page 1's 3-row snapshot
       // and showed nothing; without orderBy in the key, last2 would share page
       // 2's ascending snapshot and show 03..01.
-      await waitFor(() => page2.size === 3 && last2.size === 3)
+      await waitFor(() => bodies(page2).join() === "06,07,08" && bodies(last2).join() === "15,14,13")
       await sleep(30)
       expect(bodies(page1)).toEqual(["01", "02", "03"])
       expect(bodies(page2)).toEqual(["06", "07", "08"])
@@ -301,7 +304,8 @@ describe("a mounted top two keeps the object's first two", () => {
         const by = name.includes("key") ? "id" : "body"
         const r = room("top-two")
         await seed(r, ["01", "02", "03", "04", "05", "06"])
-        const gate: Gate = { hold: false, queue: [] }
+        const held: Array<string> = []
+        const gate: Gate = { hold: false, queue: [], held }
         const t = transportFor(r, { gate })
         const source = onDemand(t)
         source.createIndex((m) => m[by], { indexType: BTreeIndex, options: { compareOptions: sort } })
@@ -309,10 +313,11 @@ describe("a mounted top two keeps the object's first two", () => {
         await top.preload()
         expect(bodies(top)).toEqual(["01", "02"])
 
-        if (offline) gate.hold = true // nothing more arrives on this socket
-        for (const statement of statements) await serverExec(r, statement)
-        if (offline) {
-          await sleep(80) // the broadcast has been sent, and is lost with the socket
+        if (!offline) for (const statement of statements) await serverExec(r, statement)
+        else {
+          gate.hold = true // nothing more arrives on this socket
+          await serverExec(r, statements.join(";")) // one broadcast
+          await waitFor(() => held.includes("uptodate")) // it has been sent, and is lost with the socket
           gate.queue = []
           gate.hold = false
           await dropSocket(r)

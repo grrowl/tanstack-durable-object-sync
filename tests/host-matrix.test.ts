@@ -77,6 +77,10 @@ function noMessageWithin(ws: WebSocket, ms: number): Promise<boolean> {
   })
 }
 
+/** What the host's own message handler has been given. */
+const hostInbox = (stub: DurableObjectStub): Promise<Array<string>> =>
+  runInDurableObject(stub, (instance) => [...(instance as unknown as FakeHost).hostInbox])
+
 const sub = (subId: string, collection: string): ClientFrame => ({ t: "sub", subId, collection })
 const insert = (txId: string, collection: string, id: string, body: string): ClientFrame => ({
   t: "mut",
@@ -98,9 +102,8 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
 
     // …and a plain string on the host socket is delegated to the host handler.
     hostWs.send("hello-host")
-    await new Promise((r) => setTimeout(r, 100))
-
     const stub = env.HOST_DO.get(env.HOST_DO.idFromName(room))
+    await expect.poll(() => hostInbox(stub)).toContain("hello-host")
     await runInDurableObject(stub, (instance, state) => {
       const host = instance as unknown as FakeHost
       // The host saw ONLY its own frame — never the sync `sub`.
@@ -160,11 +163,8 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
     const room = "delegate-msg"
     const hostWs = await openHostWs(`/host/${room}/_host`)
     hostWs.send("host-frame")
-    await new Promise((r) => setTimeout(r, 100))
     const stub = env.HOST_DO.get(env.HOST_DO.idFromName(room))
-    await runInDurableObject(stub, (instance) => {
-      expect((instance as unknown as FakeHost).hostInbox).toContain("host-frame")
-    })
+    await expect.poll(() => hostInbox(stub)).toContain("host-frame")
     hostWs.close()
   })
 
