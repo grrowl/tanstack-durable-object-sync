@@ -162,8 +162,10 @@ describe("against a real object", () => {
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   /** The list is right, still takes changes, and nothing says otherwise. */
   const healed = async (b: Board, q: ReturnType<typeof first>, want: string): Promise<void> => {
-    await expect.poll(() => shown(q), { timeout: 3000 }).toBe(want)
-    await expect.poll(() => [q.health.hasErrors, b.rows.health.hasErrors]).toEqual([false, false])
+    // Ends before the test's own time limit does, so a failure shows this state.
+    const { subs, pages } = b.t as unknown as { subs: Map<string, unknown>; pages: Map<string, unknown> }
+    const state = () => ({ shown: shown(q), errors: [...q.health.sources, q.health].map((h) => (h.error ?? h.failureReason)?.message), subs: subs.size, waits: pages.size })
+    await expect.poll(state, { timeout: 2000 }).toEqual({ shown: want, errors: [undefined, undefined], subs: expect.any(Number), waits: expect.any(Number) })
   }
 
   it("a short drop", async () => {
