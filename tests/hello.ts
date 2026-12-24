@@ -45,6 +45,6 @@ type Emit = (type: string, ev: { data?: unknown }) => void
  *  return true, or return false for any other frame. */
 export function answersHello(data: unknown, emit: Emit, logId = "log-1"): boolean {
   if ((codec.decode(data as ArrayBuffer) as ClientFrame).t !== "hello") return false
-  queueMicrotask(() => emit("message", { data: codec.encode({ t: "hello", v: PROTOCOL_VERSION, logId }) }))
+  queueMicrotask(() => emit("message", { data: codec.encode({ t: "hello", v: PROTOCOL_VERSION, logId, ping: false }) }))
   return true
 }

@@ -100,7 +100,8 @@ export interface SyncableOptions<TUser = unknown> {
    *  owns every upgrade (0.4.0 parity). */
   path?: string
   /** `setWebSocketAutoResponse("ping","pong")` — DO-global. Default: true when
-   *  Base === DurableObject (preserves SyncDurableObject), false otherwise. */
+   *  Base === DurableObject (preserves SyncDurableObject), false otherwise.
+   *  Without it a client cannot notice a connection that died without a close. */
   autoResponse?: boolean
   /** `PRAGMA case_sensitive_like = ON` — connection-global. Same defaulting rule
    *  as `autoResponse`. Without it a query that uses `like` is refused. */
@@ -654,7 +655,10 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         const sid = this.#socketIdFor(ws)
         if (sid) persistSocket(this.#sql, sid, PROTOCOL_VERSION)
         this.#greeted.add(ws)
-        this.#send(ws, { t: "hello", v: PROTOCOL_VERSION, logId: logId(this.#sql) })
+        // Asked of the runtime, since a host can set the pair itself.
+        const auto = this.ctx.getWebSocketAutoResponse()
+        const ping = auto?.request === "ping" && auto.response === "pong"
+        this.#send(ws, { t: "hello", v: PROTOCOL_VERSION, logId: logId(this.#sql), ping })
       }
 
       /** Shape-guard: returns true iff `v` is a structurally valid ClientFrame.

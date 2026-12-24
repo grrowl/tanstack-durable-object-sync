@@ -54,7 +54,8 @@ library's dependency graph; you supply `Base`.
   `this.sync.configure({ autoResponse: true, caseSensitiveLike: true, recursiveTriggers: true })`:
   - `autoResponse`: `setWebSocketAutoResponse("ping","pong")` is DO-wide and
     would answer a literal `"ping"` frame from *your host's* client before the
-    host sees it.
+    host sees it. (Without it the sync client sends no pings, and cannot notice a
+    connection that died without a close.)
   - `caseSensitiveLike`: `PRAGMA case_sensitive_like = ON` is connection-wide
     and changes your host's own `LIKE` queries. (Without it a query that uses
     `like` is refused with `UNSUPPORTED_QUERY`.)

@@ -77,7 +77,8 @@ Before 1.0, the public API changed between 0.x releases.
   index with `COLLATE BINARY`.
 - **Raw clients only: the frames changed.** A `sub` carries `token: { logId, seq }` in place of
   `since`. `reset` always names its subscription, and a snapshot always follows it. Only
-  `snap-end` and `uptodate` carry a `seq`. `snap` has no `key`. A refused `sub` or `fetch` is
+  `snap-end` and `uptodate` carry a `seq`. `snap` has no `key`. The server's `hello` has
+  `ping: true` when it answers a text `ping` with `pong`. A refused `sub` or `fetch` is
   answered with `{ t: "error", request, id, code }`.
 
 ### Added
@@ -99,10 +100,19 @@ Before 1.0, the public API changed between 0.x releases.
   from one shared position. If the connection dropped again before all of them had caught
   up, the others missed changes for good, with no error. Now each one resumes from its
   own place, and only its own answers move it.
-- **A collection cannot look healthy while the server never catches it up.** Once the server
-  can be reached again after a drop, a collection that has not caught up within `timeoutMs`
-  keeps its rows and gets `health.hasErrors`. While the server cannot be reached, it waits
-  as long as `reconnectDelay` says.
+- **A collection cannot look healthy while the server never catches it up.** A collection that
+  has not caught up after a drop within `timeoutMs` of open connection keeps its rows and gets
+  `health.hasErrors`. While there is no connection, it waits as long as `reconnectDelay` says.
+- **A connection that died without a close is replaced.** It used to stay in use: changes stopped
+  with no sign, and every write timed out. Now the client sends a ping after 25 seconds with
+  nothing received, and reconnects when no answer comes within 10 seconds. The runtime
+  answers, so the object is not woken. Over a host with its own base class this needs
+  `configure({ autoResponse: true })`.
+- **A write made while offline waits for the connection.** It used to fail with the next failed
+  dial, about a second later. Now it is sent as soon as there is a connection, and fails only
+  at its time limit.
+- **The client reconnects at once when the browser comes back online**, also in the middle of a
+  long backoff.
 - **A first load waits out a short outage.** A failed first dial used to fail the collection
   at once. An on-demand collection is now ready without a connection, and each of its
   queries waits for its own rows. So `preload()` of an on-demand collection no longer tells

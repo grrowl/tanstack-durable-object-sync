@@ -194,8 +194,8 @@ describe("reconnect attempt counter (drives the backoff)", () => {
     // A drop after the connection stayed open 5 s starts over at attempt 1,
     // otherwise a long-lived client would pay maximum backoff for every later
     // blip. Shift the clock so the open socket looks 5 s old.
-    const realNow = Date.now.bind(Date)
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 5_000)
+    const realNow = performance.now.bind(performance)
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + 5_000)
     try {
       fakes[2]!.emit("close", { code: 1006 })
       await waitFor(() => fakes.length === 4)

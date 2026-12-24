@@ -30,12 +30,11 @@ async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   }
 }
 
-/** Make every later Date.now() read `ms` further on, so a socket opened before
- *  this call looks `ms` older when it closes. Call it BEFORE any waitFor whose
- *  start time must agree with the shifted clock. */
+/** Make every later performance.now() read `ms` further on, so a socket opened before
+ *  this call looks `ms` older when it closes. */
 function ageOpenSocketsBy(ms: number): void {
-  const realNow = Date.now.bind(Date)
-  vi.spyOn(Date, "now").mockImplementation(() => realNow() + ms)
+  const realNow = performance.now.bind(performance)
+  vi.spyOn(performance, "now").mockImplementation(() => realNow() + ms)
 }
 
 afterEach(() => {
