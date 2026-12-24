@@ -93,4 +93,18 @@ describe("tagged value codec", () => {
     expect(() => encode(() => 1)).toThrow(/cannot encode/)
     expect(() => encode(Symbol("x"))).toThrow(/cannot encode/)
   })
+
+  it("decode never writes to an object that existed before the call", () => {
+    // The meta path is input. Both of these reach Object.prototype unless every
+    // step must be an own property of the decoded payload.
+    const paths = [["__proto__", "polluted"], ["constructor", "prototype", "polluted"]]
+    try {
+      for (const path of paths) {
+        expect(() => decode(JSON.stringify({ d: {}, m: [[path, "nan"]] }))).toThrow(TypeError)
+      }
+      expect("polluted" in {}).toBe(false)
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).polluted
+    }
+  })
 })

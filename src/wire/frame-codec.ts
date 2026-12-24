@@ -1,10 +1,11 @@
 // Frame codec (ADR-0001 D1): binary MessagePack on the wire by default, with a
 // JSON codec for debugging / human-readable transports.
 //
-// Two codecs, identical fidelity:
+// Two codecs. Both refuse the same values at encode (assertEncodable):
 //   - binary: @msgpack/msgpack. Natively preserves the wire-relevant value
 //     types — number incl. NaN/±Infinity, Uint8Array (bin), Date (timestamp
-//     extension), and bigint (useBigInt64). Compact and fast.
+//     extension), and bigint (useBigInt64). `undefined` arrives as null and -0
+//     as 0. Compact and fast.
 //   - json:   the M1 tagged value codec (./codec.ts), so JSON debugging keeps
 //     full fidelity for Date/bigint/etc. that bare JSON would lose.
 //
@@ -14,7 +15,7 @@
 // measured rather than assumed. Flagged here rather than silently dropped.
 
 import { decode as mpDecode, encode as mpEncode, ExtensionCodec } from "@msgpack/msgpack"
-import { decode as valueDecode, encode as valueEncode } from "./codec.ts"
+import { assertEncodable, decode as valueDecode, encode as valueEncode } from "./codec.ts"
 import type { ClientFrame, ServerFrame } from "./frames.ts"
 
 export type Frame = ClientFrame | ServerFrame
@@ -56,7 +57,10 @@ const MSGPACK_OPTS = { useBigInt64: true, extensionCodec } as const
 
 const binaryCodec: FrameCodec = {
   binary: true,
-  encode: (frame) => mpEncode(frame, MSGPACK_OPTS),
+  encode: (frame) => {
+    assertEncodable(frame)
+    return mpEncode(frame, MSGPACK_OPTS)
+  },
   decode: (data) => mpDecode(toBytes(data), MSGPACK_OPTS) as Frame,
 }
 

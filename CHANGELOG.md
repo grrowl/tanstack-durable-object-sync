@@ -218,6 +218,16 @@ While pre-1.0, the public API may change between 0.x releases.
   bigint, an `orderBy` that is not an array, a function with no `args` or
   with `args` that is not an array, and a function named after an
   `Object.prototype` member such as `toString` (ADR-0013 amendment).
+- **A value the wire cannot carry exactly is refused with a `TypeError`.** This
+  covers a bigint wider than 64 bits, an invalid Date, a function, a symbol, an
+  own `__proto__` key, and any object that is not a plain one: Map, Set,
+  RegExp, a typed array other than `Uint8Array`, DataView, a class instance. A
+  mutation or command that sends one rejects before anything is sent, and a
+  command that returns one is rejected with `NON_SERIALIZABLE` after it ran.
+  An on-demand live query whose `where` holds one goes to `error`.
+  Before, a wide bigint arrived as another number and most of the others as
+  `{}` or as bytes. Decoding a tagged value can no longer write to
+  `Object.prototype`. The wire format is unchanged.
 
 ### Tests
 

@@ -280,6 +280,18 @@ describe("no mutation handler, at client altitude", () => {
 })
 
 describe("command error paths", () => {
+  it("a result the wire cannot carry is rejected, and so is its retry", async () => {
+    // It must be refused before the receipt is recorded. Refused only at the
+    // send, the client would get no reply, then or on a retry.
+    const ws = await openWs("/sync/err-cmd-wide")
+    for (let i = 0; i < 2; i++) {
+      send(ws, { t: "call", txId: "c1", name: "wideResult", args: {} })
+      const frames = await collectUntil(ws, (f) => f.t === "rejected" || f.t === "committed")
+      expect(frames.at(-1)).toMatchObject({ t: "rejected", error: { code: "NON_SERIALIZABLE" } })
+    }
+    ws.close()
+  })
+
   it("command execute throws → rejected with generic message, detail not leaked", async () => {
     const ws = await openWs("/sync/err-cmd-boom")
     send(ws, { t: "call", txId: "c1", name: "boom", args: {} })
