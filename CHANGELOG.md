@@ -18,6 +18,8 @@ While pre-1.0, the public API may change between 0.x releases.
   sync.** It used to treat every socket of the object as a sync socket, so that
   sockets accepted by 0.4.0 or older survived the upgrade. A hibernating
   WebSocket you accept yourself is now left alone.
+  Such a socket can stay open if the object hibernated across the deploy, and it
+  then gets no changes until its client reconnects, for example on a page reload.
 - **BREAKING: `@tanstack/db` 1.x only.** The peer range is `>=1.0.0-rc.1`, which
   includes the 1.0 release candidates. Apps on `@tanstack/db` 0.8 to 0.15 stay
   on 0.8.x of this package. A collection whose first load failed recovers
