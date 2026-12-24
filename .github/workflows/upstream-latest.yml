@@ -1,6 +1,6 @@
 name: Upstream latest
 
-# The safety net for the uncapped peer range (ADR-0022): run everything against
+# The safety net for the uncapped peer range (ADR-0030): run everything against
 # whatever `@tanstack/db@latest` is today. PR CI never floats; this does.
 # Red means upstream broke us — fix it or record the incompatibility in an ADR.
 # Green on a newer release means the locked devDependency can move up.

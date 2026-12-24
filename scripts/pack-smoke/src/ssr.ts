@@ -1,7 +1,7 @@
 // Worker-side SSR render (README "SSR"): per-request DbClient over a snapshot
 // transport, dehydrated for the browser. This path pulls @tanstack/db's query
-// runtime into the Worker's module graph — the path that crashed at module
-// evaluation on @tanstack/db 0.8.5 (ADR-0022).
+// runtime into the Worker's module graph — the path where a
+// module-scope restriction of workerd shows (ADR-0022, Context).
 import { collectionOptions, DbClient } from "@tanstack/db"
 import { doCollectionOptions, SsrSnapshotTransport, type SnapshotRead } from "tanstack-durable-object-sync/client"
 import type { Api } from "./schema.js"
