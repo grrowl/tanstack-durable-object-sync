@@ -401,6 +401,49 @@ describe("one failure path", () => {
     expect(closed).toEqual([[4403, "denied"]])
   })
 
+  it("a denial is final whatever the pacing function says, and does not ask it", async () => {
+    const asked: Array<number | undefined> = []
+    const { t, sockets, closed } = fakes({
+      reconnectDelay: (_attempt, code) => (asked.push(code), 1), // the documented fixed delay
+      prepare: (f, n) => void (n > 1 && (f.onSend = () => queueMicrotask(() => f.drop(4403, "denied")))),
+    })
+    const a = reader()
+    t.subscribe("a", "messages", a.handler)
+    await t.connect()
+    sockets[0]!.drop(1006)
+    expect((await a.failed).message).toMatch(/4403: denied/)
+    expect(closed).toEqual([[4403, "denied"]])
+    expect(sockets.length).toBe(2)
+    expect(asked).toEqual([1006])
+  })
+
+  it("a denial is a close code from 4000 to 4999, and no other", async () => {
+    for (const [code, denied] of [[3999, false], [4000, true], [4999, true], [1000, false]] as const) {
+      const { t, sockets } = fakes()
+      t.subscribe("a", "messages", reader().handler)
+      await t.connect()
+      sockets[0]!.drop(code)
+      expect(await caught(t.connect()), String(code))[denied ? "toBeInstanceOf" : "toBe"](denied ? TransportClosedError : ("resolved" as never))
+      t.close()
+    }
+  })
+
+  it("a dial made on demand during a backoff spends no attempt, however it fails", async () => {
+    const attempts: Array<number> = []
+    const { t, sockets } = fakes({
+      reconnectDelay: (attempt) => (attempts.push(attempt), attempt > 2 ? null : 60_000),
+      prepare: (f, n) => void (n > 1 && (f.onSend = () => queueMicrotask(() => f.drop(1011, "restarting")))),
+    })
+    const a = reader()
+    t.subscribe("a", "messages", a.handler)
+    await t.connect()
+    sockets[0]!.drop(1006)
+    for (let i = 0; i < 3; i++) expect((await caught(t.connect())).message).toMatch(/1011: restarting/)
+    expect(attempts).toEqual([1])
+    expect(a.errors).toEqual([])
+    t.close()
+  })
+
   it("a read that ran out of time is taken back from the server", async () => {
     const { t, sockets } = fakes({ timeoutMs: 40 })
     const a = reader()

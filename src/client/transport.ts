@@ -167,7 +167,8 @@ class SocketClosedError extends Error {
  *  open 5 s) and, when the drop came from a socket close, that close's
  *  code/reason (a failed `open()` has no close frame, so both are undefined).
  *  Return the delay in ms before the next attempt, or `null` to end the
- *  transport. */
+ *  transport. Not asked about a denial (a close code from 4000 to 4999), which
+ *  always ends the transport, nor about a dial made on demand during a backoff. */
 export type ReconnectDelayFn = (attempt: number, closeCode?: number, closeReason?: string) => number | null
 
 /** How long a connection must stay open before its loss resets the attempt
@@ -178,17 +179,11 @@ export type ReconnectDelayFn = (attempt: number, closeCode?: number, closeReason
  *  reasons. Compared when the socket goes away: no timer. */
 const HEALTHY_OPEN_MS = 5_000
 
-/** The default reconnect policy: capped exponential backoff with full jitter —
- *  a uniform delay in [0, min(cap, base·2^(attempt−1))], cap 30 s (never below
- *  the base) — and application close codes (4000-4999) are terminal: the
- *  server closed deliberately (e.g. an accept-then-close 4403 auth rejection),
- *  so retrying cannot succeed. */
+/** The default pacing: capped exponential backoff with full jitter — a uniform
+ *  delay in [0, min(cap, base·2^(attempt−1))], cap 30 s (never below the base). */
 export function defaultReconnectDelay(baseMs: number, capMs = 30_000): ReconnectDelayFn {
   const cap = Math.max(capMs, baseMs)
-  return (attempt, closeCode) => {
-    if (closeCode !== undefined && closeCode >= 4000 && closeCode <= 4999) return null
-    return Math.random() * Math.min(cap, baseMs * 2 ** (attempt - 1))
-  }
+  return (attempt) => Math.random() * Math.min(cap, baseMs * 2 ** (attempt - 1))
 }
 
 export interface TransportOptions {
@@ -211,9 +206,9 @@ export interface TransportOptions {
    *  transport. Default: `defaultReconnectDelay(250)`. A truly fixed delay
    *  is a policy too: `() => 500`. */
   reconnectDelay?: number | ReconnectDelayFn
-  /** Called when the transport ended by itself: the policy returned `null`
-   *  (default: any 4000-4999 application close, e.g. an auth rejection), or the
-   *  server speaks another protocol version. Everything pending has settled by
+  /** Called when the transport ended by itself: the server denied it with a
+   *  4000-4999 close, `reconnectDelay` returned `null`, or the server speaks
+   *  another protocol version. Everything pending has settled by
    *  then. Never called for `close()`. */
   onClosed?: (code: number | undefined, reason: string | undefined) => void
 }
@@ -538,19 +533,22 @@ export class WebSocketTransport<Api = unknown> {
     }
   }
 
-  /** Ask the policy, then dial again after its delay or end. */
+  /** Dial again after the policy's delay, or end. */
   private retry(cause: unknown): void {
     this.lastFailure = cause
     const { code, reason } = cause instanceof SocketClosedError ? cause : {}
-    // A dial made on demand during the backoff failed: the wait goes on, and the
-    // policy is not asked again. A close code is an answer it has not seen.
-    if (this.retryTimer !== null && code === undefined) return
-    this.clearRetryTimer()
     let delay: number | null = null
-    try {
-      delay = this.reconnectDelay(++this.reconnectAttempt, code, reason)
-    } catch (e) {
-      cause = e
+    // The server closed on purpose (4403 for a user it denies): trying again
+    // cannot help, whatever the policy would say.
+    const denied = code !== undefined && code >= 4000 && code <= 4999
+    if (!denied) {
+      // A dial made on demand during the backoff failed: the wait goes on.
+      if (this.retryTimer !== null) return
+      try {
+        delay = this.reconnectDelay(++this.reconnectAttempt, code, reason)
+      } catch (e) {
+        cause = e
+      }
     }
     if (delay === null) {
       const why = cause instanceof Error ? cause.message : String(cause)

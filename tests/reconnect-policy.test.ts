@@ -14,9 +14,9 @@ import { answersHello } from "./hello.ts"
 // handshake status is invisible to a browser WebSocket. A transport that
 // blindly reconnects on ANY close turns that rejection into an infinite retry
 // loop against the DO, and a fixed retry interval turns a DO outage into a
-// thundering herd. So the reconnect delay is a POLICY function: the default
-// treats 4000-4999 as terminal (surfaced via onClosed) and otherwise backs off
-// exponentially with full jitter, resetting the attempt counter once a
+// thundering herd. So the reconnect delay is a POLICY function: a
+// 4000-4999 close ends the transport (surfaced via onClosed) before the policy
+// is asked, and the default backs off exponentially with full jitter, resetting the attempt counter once a
 // connection has proven healthy by staying open (amendment 2026-11-17).
 
 function noopHandler(): SubHandler {
@@ -48,16 +48,6 @@ function serverDrop(room: string, code: number, reason: string): Promise<unknown
 describe("defaultReconnectDelay policy", () => {
   afterEach(() => {
     vi.restoreAllMocks()
-  })
-
-  it("application close codes 4000-4999 are terminal (null); everything else retries", () => {
-    const policy = defaultReconnectDelay(250)
-    expect(policy(1, 4000)).toBeNull()
-    expect(policy(1, 4403, "org access denied")).toBeNull()
-    expect(policy(5, 4999)).toBeNull()
-    expect(policy(1, 1000)).not.toBeNull() // normal closure: transient (hibernation, redeploy)
-    expect(policy(1, 1006)).not.toBeNull() // abnormal drop: transient
-    expect(policy(1)).not.toBeNull() // connect failure: no close frame at all
   })
 
   it("backs off exponentially from the base and caps at 30s", () => {
@@ -265,7 +255,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
     let opens = 0
     const t = new WebSocketTransport({
       url: "wss://fake-stale-timer",
-      reconnectDelay: (_attempt, code) => (code !== undefined && code >= 4000 && code <= 4999 ? null : 50),
+      reconnectDelay: () => 50,
       onClosed: (code, reason) => closed.push([code, reason]),
       open: async () => {
         opens++
