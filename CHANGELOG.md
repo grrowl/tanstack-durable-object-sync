@@ -4,149 +4,172 @@ All notable changes to `tanstack-durable-object-sync` are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-While pre-1.0, the public API may change between 0.x releases.
+Before 1.0, the public API changed between 0.x releases.
 
-## [Unreleased]
+## [1.0.0] — unreleased
+
+[`docs/contract.md`](./docs/contract.md) lists everything 1.0 promises.
+
+### Upgrading from 0.8
+
+- **`@tanstack/db` 1.x only**, which today means its release candidates. On an older
+  version, stay on 0.8.x.
+- **Deploy the Durable Object and the browser bundle together.** Every socket begins with
+  a hello, and it refuses a mixed pair. A page that still runs the old bundle must be
+  reloaded.
+- **`close()` is final.** Build a new transport and new collections to connect again, also
+  after the server denied the user with a 4000 to 4999 close.
+- **The cursor API is gone:** `appliedCursor`, `hasPosition`, `seedCursor()`, `awaitSeq()`
+  and the `since` argument of `subscribe()`. To wait for a write, await the write.
+- **A refused read is an error**, no longer an empty result. Handle `ReadRejectedError`
+  where you load data.
+- **The `codec` option is gone.** The wire is always MessagePack.
+
+### Breaking
+
+- **Only `@tanstack/db` 1.x is supported.** The peer range is `>=1.0.0-rc.1`. A collection
+  whose first load failed starts again with `collection.reload()`, and no collection
+  leaves `error` by itself (ADR-0030).
+- **Every socket begins with a hello.** The client and the server exchange their protocol
+  version before any read or write. The server closes any other socket with 4400, and an
+  older client stops there. A client of this release gets no hello from an older server,
+  so its reads and writes fail at the time limit. If you speak the protocol yourself, send
+  `{ t: "hello", v: 1 }` and wait for the answer.
+- **A read the server cannot serve fails with `ReadRejectedError`.** Its `code` is
+  `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`, `LIMIT` or `INTERNAL`. Such a read used to look
+  like a query with no rows, or never ended. An empty result now always means that no rows
+  match. `readSyncSnapshot` resolves with `{ error: code }`, where it used to throw, so check
+  for it if you call it yourself.
+- **Every read and write has one time limit, and `timeoutMs` defaults to 10 seconds.** It was
+  5 seconds, and the first load of a collection could wait for ever. The limit counts from
+  the moment the read or write was asked for, retries included. Raise it for a large
+  eager collection, or use `syncMode: "on-demand"`. Reads of a server render have the same
+  limit.
+- **A transport that ended stays ended.** After `close()`, a 4000 to 4999 close or a
+  `reconnectDelay` that returned `null`, `connect()` and later reads and writes reject with
+  `TransportClosedError`. They used to revive it. A 4000 to 4999 close ends the transport
+  before a `reconnectDelay` function is asked, and `defaultReconnectDelay` no longer looks at
+  close codes. Everything pending settles, and collections that showed rows keep them with
+  `health.hasErrors` set.
+- **A write with an unknown outcome always ends with `ConnectionLostError`.** This now
+  includes a write with no receipt in time, a write in flight at `close()`, and a command
+  that the object restarted under. These used to be a plain `Error`.
+- **A server render hands over rows and no position.** The browser takes its own snapshot,
+  which replaces the rendered rows of an eager collection. An on-demand collection drops
+  them, and each mounted query loads its own. To show rendered rows from the first paint
+  with no loading state, preload the query with `db.preloadLiveQuery()`, or use
+  `routerWithDbClient`. The rows of an eager collection are sent once more than before.
+- **`SyncDurableObject` serves only the sockets it accepted for sync.** A hibernating
+  WebSocket you accept yourself is now left alone. A sync socket that was opened under 0.4.0
+  or older and is still open gets no changes until its client reconnects.
+- **A custom `Transport` or `SubHandler` must change.** `onSnapshot(rows)` replaces `onSnap` and
+  `onSnapEnd`. `onChanges(changes)` replaces `onDelta` and `onUptodate`, and the optional
+  `onCommit()` follows it. The new `onError` gets every failure. `onRestart` is gone and
+  `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
+  nothing, and `Transport` no longer has `connect()`.
+- **An eager collection's `where` is refused if the server would match other rows than the
+  client.** This is new for a `like` pattern with a `_`, and for a comparison with a `Date`, a
+  boolean, `NaN` or bytes. Compare with a string or a number instead.
+- **`like` on a host with its own base class needs `configure({ caseSensitiveLike: true })`.**
+  Without it a query that uses `like` is refused, because SQLite ignores case there.
+- **An index with its own collation no longer serves a synced query.** Every column is
+  compared and sorted by its exact text. If you index a `COLLATE NOCASE` column, add an
+  index with `COLLATE BINARY`.
+- **Raw clients only: the frames changed.** A `sub` carries `token: { logId, seq }` in place of
+  `since`. `reset` always names its subscription, and a snapshot always follows it. Only
+  `snap-end` and `uptodate` carry a `seq`. `snap` has no `key`. A refused `sub` or `fetch` is
+  answered with `{ t: "error", request, id, code }`.
+
+### Added
+
+- **Server rendering is stable.** It was experimental.
+- **An on-demand query works with any condition the client can check.** A function on a column
+  such as `upper()`, `ilike`, a `like` pattern over 50 bytes and a query over a limit of
+  SQLite used to be refused. Now the client checks each part of an `and` that the server
+  cannot read. The query loads every row the rest of its `where` matches, or the whole
+  collection when nothing else is left.
+- **`readSyncSnapshot` takes a `cursor`** and answers the whole page as of one moment. A render
+  used to read such a page in two parts, and a row could move between them.
+- **`ReadRejectedError`**, and the types `ReadErrorCode` and `RowChange`.
+- **`docs/contract.md`**, the list of what this library promises. Each line has a test.
 
 ### Fixed
 
-- **A row that left a table without a `DELETE` statement stayed on clients.**
-  `INSERT OR REPLACE` that took away another row (the one holding a conflicting
-  `UNIQUE` value), and an `UPDATE` of the primary key, logged only the new key.
-  Subscribers kept the old row until their next full snapshot. The first is
-  fixed by `PRAGMA recursive_triggers = ON`, by default over a bare
-  `DurableObject` and with `configure({ recursiveTriggers: true })` over another
-  host; a trigger of your own that writes the table it watches now runs itself.
-  The second is fixed by a fourth trigger per collection. Rows left behind
-  before this release stay until the client takes a fresh snapshot.
-- **The server matched some text differently from the client, so a row could show
-  and then go at its next change, or be missing.** Five cases:
-  - A `_` in a `like` pattern matches an emoji in SQLite and not in the client.
-    Such a pattern is no longer sent to SQLite. An on-demand query loads the rows
-    the rest of its `where` matches and the client filters. An eager collection
-    with one in its `where` is refused with `UNSUPPORTED_QUERY`.
-  - `like` on a column that holds numbers or bytes matched them as text (`12%`
-    matched 123). It now matches text only, as the client does.
-  - A column declared with `COLLATE NOCASE` or `RTRIM` was compared and sorted by
-    that collation. Every column is now compared and sorted by its exact text. An
-    index with another collation no longer serves these queries, so if you have
-    one, add an index with `COLLATE BINARY`.
-  - A `Date`, a boolean, `NaN` or bytes as the value to compare with reached SQLite
-    as something else, so `gt(m.at, new Date())` on a column of numbers matched
-    nothing. The client now does such a comparison in an on-demand query, and an
-    eager `where` with one is refused with `UNSUPPORTED_QUERY`. Compare with a
-    number or a string to let the server filter.
-  - On a host with its own base class, `like` ignored case unless you set
-    `configure({ caseSensitiveLike: true })`. Without it, a query that uses `like`
-    is now refused with `UNSUPPORTED_QUERY`.
-- **An on-demand query works with any condition the client can check.** A function
-  on a column such as `upper()`, `ilike`, a `like` pattern over 50 bytes and a
-  query over a limit of SQLite used to fail with `UNSUPPORTED_QUERY`. Now each
-  part of an `and` that the server cannot read is left to the client, which loads
-  the rows the rest of the `where` matches, or the whole collection when nothing
-  else is left. An eager collection's own `where` is still refused.
+- **No subscription skips changes after two drops in a row.** All subscriptions used to resume
+  from one shared position. If the connection dropped again before all of them had caught
+  up, the others missed changes for good, with no error. Now each one resumes from its
+  own place, and only its own answers move it.
+- **A collection cannot look healthy while the server never catches it up.** Once the server
+  can be reached again after a drop, a collection that has not caught up within `timeoutMs`
+  keeps its rows and gets `health.hasErrors`. While the server cannot be reached, it waits
+  as long as `reconnectDelay` says.
+- **A first load waits out a short outage.** A failed first dial used to fail the collection
+  at once. An on-demand collection is now ready without a connection, and each of its
+  queries waits for its own rows. So `preload()` of an on-demand collection no longer tells
+  you that the server can be reached.
+- **A write in flight is sent again after a drop, also when no collection is loaded.** It used
+  to fail at once in that case.
+- **A write runs at most once per `txId`, also across a restart.** A command that was waiting
+  when the object restarted ran a second time when the client sent it again. Now the call
+  ends with `ConnectionLostError`. A mutation's receipt is stored in the same transaction as
+  its writes. A command whose result is too large to store (about 2 MB) is rejected with
+  `NON_SERIALIZABLE`; it used to get no reply.
+- **A write is never sent again to a recreated object.** If the storage was replaced while a
+  write was in flight, the new storage did not know the write and ran it again. An old
+  "clear the room" could delete new messages. It now ends with `ConnectionLostError`.
+- **A client keeps up with an object whose storage was recreated.** The place of a subscription
+  names its log, so a place in the old log is never taken for one in the new log.
+- **Deleting an object's storage reconnects its clients.** After `storage.deleteAll()` a
+  connected client kept the old rows and got no changes.
+- **What a command wrote reaches clients when the command fails.** Connected clients used to
+  keep rows that the command had deleted. A command is still not all-or-nothing: what it
+  wrote before it threw stays written.
+- **A lost frame ends the connection instead of leaving wrong rows.** The server ignored an
+  error from `send`, and the client ignored a frame it could not decode, so a change could
+  be missing with no sign. Now the connection is closed, and the reconnect fetches what was
+  missed. Text messages are never frames, so a `ping` and `pong` of your own still work.
+- **A limited on-demand query keeps the right rows after a change.** When a row moved out of
+  the window, the query could keep that row and miss the one that took its place. Each
+  request with a limit now reads its rows again.
+- **A row that moves between two on-demand queries is not seen gone in between.** The changes
+  of one broadcast to one collection are applied in one step.
+- **`reload()` no longer brings back a deleted row.** This happened when the row arrived while a
+  local write was in flight and was deleted before the reload.
+- **A row replaced while a local write is in flight shows its last value.** A second
+  `INSERT OR REPLACE` of the row left the first value there. A change that cannot be applied
+  now ends the collection's live feed with an error, and nothing that arrived with it is
+  applied.
+- **A server-rendered page can no longer leave out or keep rows for good.** Depending on
+  when the page arrived, older rows could stay missing, deleted rows could come back, and a
+  column added after the render never reached the browser.
+- **A server render does not use a read whose query was released.** Its answer could put a
+  deleted row into the next query.
+- **The server matches the same rows as the client.** SQLite read some conditions in another
+  way, so a row could be missing, or show and then go at its next change:
+  - a `_` in a `like` pattern matched an emoji;
+  - `like` matched numbers and bytes as if they were text;
+  - `eq` found the text `"1.0"` for the number 1, and the number 1 for the text `"1"`;
+  - a `Date`, a boolean or `NaN` to compare with became another value;
+  - a column with `COLLATE NOCASE` or `RTRIM` was compared and sorted by that collation;
+  - `like` ignored case on a host with its own base class.
+- **A reconnect after the change log was emptied by its age limit** no longer loads everything
+  again when nothing was missed.
+
+### Removed
+
+- From `WebSocketTransport` and `Transport`: `appliedCursor`, `hasPosition`, `seedCursor()`,
+  `awaitSeq()`, and the `since` argument of `subscribe()`.
+- The `codec` option of `WebSocketTransport`, and the JSON frames. The server never read them,
+  so a transport with that option could not sync.
+- The type `DoSyncMeta`, and the `cursor` in the answer of `readSyncSnapshot`.
+- The empty sync commit after each on-demand mutation. `@tanstack/db` 1.x does not need it.
+
+## [0.8.0] — unreleased
+
+The last line that supports `@tanstack/db` before 1.0.
 
 ### Changed
 
-- **BREAKING: each subscription resumes from its own place, and the shared cursor
-  is gone.** After a lost connection every subscription used to resume from one
-  position. If the connection dropped again before all of them had caught up, the
-  others skipped the changes they had missed, for good and with no error. Now only
-  a subscription's own answers move its place, and a write receipt, a page or
-  another subscription never does. Removed from `WebSocketTransport` and
-  `Transport`: `appliedCursor`, `hasPosition`, `seedCursor()`, `awaitSeq()` and
-  the `since` argument of `subscribe()`. To wait for a write, await the write.
-- **BREAKING for a custom `SubHandler`:** it gets whole answers. `onSnapshot(rows)`
-  replaces `onSnap` and `onSnapEnd`, and `onChanges(changes)` replaces `onDelta`
-  and `onUptodate`. The new optional `onCommit()` follows once every subscription
-  has had its changes of one broadcast. `onRestart` is gone, because an answer that a drop cut short is
-  never delivered. `onReset` is optional. A handler that throws ends its
-  subscription with that error.
-- **BREAKING (raw clients only):** a `sub` frame carries `token: { logId, seq }`
-  in place of `since`. The server resumes from it when it can prove the rows.
-  Otherwise it sends `reset` and a snapshot. `reset` always names its subscription.
-  Only `snap-end` and `uptodate` carry a `seq` now. `committed`, `page`, `d` and
-  `snap` no longer do, and `snap` has no `key`, which is in its row.
-- **BREAKING: a server render hands over rows and no position.** The browser's
-  first subscription takes a fresh snapshot that replaces the rendered rows. An
-  on-demand collection drops them when it starts, and each mounted query loads its
-  own. To show rendered rows from the first
-  paint with no loading state, preload the query with `db.preloadLiveQuery()`, or
-  use `routerWithDbClient`. This costs one more transfer of an eager collection.
-  `DoSyncMeta` is gone, and so is
-  the `cursor` in the answer of `readSyncSnapshot`. Server rendering is no longer
-  experimental.
-- `readSyncSnapshot` takes a `cursor` and answers the whole page as of one moment.
-  A render used to read such a page in two parts, and a row could move between them.
-
-- **BREAKING: every socket begins with a hello, and both ends must be upgraded
-  together.** The client and the server exchange their protocol version before
-  any read or write. A server closes a socket whose first frame is not a hello of
-  its version with 4400. An older client stops there, so the page must be reloaded
-  with the new bundle. A socket that stayed open across the deploy is closed when
-  the object wakes, so its client reconnects and meets the same answer. A client of this release never gets a hello from an older
-  server, and its reads and writes fail at the time limit. If you speak the
-  protocol yourself, send `{ t: "hello", v: 1 }` and wait for the answer.
-- **BREAKING: a read the server cannot serve fails.** An unknown collection, a
-  query the server does not support, a limit, and an unexpected server error used
-  to look like a query with no rows, or never ended. Now `preload()` rejects with
-  `ReadRejectedError`, whose `code` is `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`,
-  `LIMIT` or `INTERNAL`. An empty result now always means that no rows match. On
-  the wire this is one frame, `{ t: "error", request, id, code }`. A `reset` is
-  only ever followed by a snapshot. `readSyncSnapshot` resolves with
-  `{ error: code }` for such a read, where it used to throw, so check for it if
-  you call it yourself. `SsrSnapshotTransport` does that for you.
-- **BREAKING: every read and write has one time limit, and `timeoutMs` defaults
-  to 10 seconds.** It was 5 seconds and did not cover the first load of a
-  collection, which could wait for ever. It now counts from the moment the read
-  or write was asked for, with all retries inside it. If a large eager collection
-  can take longer to load, raise it or use `syncMode: "on-demand"`. Reads of a
-  server render have the same limit (`SsrSnapshotTransport`'s `timeoutMs`).
-- **BREAKING: a transport that ended stays ended.** After `close()`, a denial
-  (a 4000 to 4999 close) or a `reconnectDelay` that returned `null`, `connect()`
-  and later writes used to revive the transport. They now reject with
-  `TransportClosedError`. Build a new transport and new collections. A 4000 to
-  4999 close ends the transport before a `reconnectDelay` function is asked, and
-  `defaultReconnectDelay` no longer looks at close codes. When a
-  transport ends, every pending read and write settles, and collections that
-  showed rows keep them with `health.hasErrors` set. Before, a denied first load
-  waited for ever and a denied live collection showed no sign of it.
-- **A collection cannot look healthy while the server never catches it up.** Once
-  the server can be reached again after a drop, a live collection that has not
-  caught up within `timeoutMs` keeps its rows and gets `health.hasErrors`. It used
-  to retry for ever with no sign. While the server cannot be reached, it waits as
-  long as `reconnectDelay` says, as before.
-- **A first load waits out a short outage.** A failed first dial used to fail the
-  collection at once, although the transport kept retrying. An on-demand
-  collection is ready without a connection, and each of its queries waits for its
-  own rows. `preload()` or `reload()` of an on-demand collection therefore no
-  longer tells you that the server is reachable.
-- **BREAKING: a write with an unknown outcome always ends with
-  `ConnectionLostError`.** This now includes a write with no receipt in time on a
-  socket that stayed open, a write that was in flight at `close()`, and a command
-  the object restarted under. These used to be a plain `Error`.
-- **A write in flight is sent again even when no collection is loaded.** It used
-  to fail at once in that case.
-- **BREAKING for a custom `Transport` or `SubHandler`:** `subscribe()` returns
-  nothing, and every failure reaches the new `SubHandler.onError`. `Transport` no
-  longer has `connect()`.
-- **BREAKING: the wire is always MessagePack.** The `codec` option of
-  `WebSocketTransport` and the JSON frame codec are gone. The server never read
-  JSON frames, so a transport with that option could not sync. A text message
-  is never a frame: both sides ignore it.
-- **BREAKING: a `SyncDurableObject` serves only the sockets it accepted for
-  sync.** It used to treat every socket of the object as a sync socket, so that
-  sockets accepted by 0.4.0 or older survived the upgrade. A hibernating
-  WebSocket you accept yourself is now left alone.
-  Such a socket can stay open if the object hibernated across the deploy, and it
-  then gets no changes until its client reconnects, for example on a page reload.
-- **BREAKING: `@tanstack/db` 1.x only.** The peer range is `>=1.0.0-rc.1`, which
-  includes the 1.0 release candidates. Apps on `@tanstack/db` 0.8 to 0.15 stay
-  on 0.8.x of this package. A collection whose first load failed recovers
-  through `collection.reload()`; no collection recovers from `error` by itself.
-  The adapter no longer issues an empty sync commit after each on-demand
-  mutation, because 1.x drops the optimistic row when the mutation settles
-  (ADR-0030).
 - **BREAKING:** `registerSync` refuses a table with a generated column named
   `rowid` (virtual or stored) or a column named `__proto__`. Both used to
   register. With the first, every read with no `orderBy` was sorted by the
@@ -173,7 +196,7 @@ While pre-1.0, the public API may change between 0.x releases.
 - **BREAKING: ids and names have a length limit.** A `subId`, `fetchId` or
   `txId` may be at most 256 UTF-8 bytes, and a collection or command name at
   most 128. A frame whose id is over the limit gets its own refusal, with
-  nothing stored: an `error` with `LIMIT` for a sub or a fetch, and
+  nothing stored: `reset` for a sub, an empty `page` for a fetch, and
   `rejected` with `LIMIT_EXCEEDED` for a mutation or command. An `unsub`
   over the limit is ignored. A receipt stored under a longer `txId` before
   this release still replays. A mutation or command whose name is over the
@@ -184,7 +207,7 @@ While pre-1.0, the public API may change between 0.x releases.
   limit only through ids the app chose: a transaction id over 256 bytes passed
   to `createTransaction({ id })`, which is now rejected with
   `LIMIT_EXCEEDED`; a `table` option the server does not register, which
-  is refused; or direct transport calls
+  reads as an empty collection, as before; or direct transport calls
   (ADR-0012 amendment).
 - **A `since` above the head of the change log gets `reset` and a
   snapshot.** It used to get `uptodate`, so a client of an object whose
@@ -211,7 +234,9 @@ While pre-1.0, the public API may change between 0.x releases.
 - **The examples run on `@tanstack/db` and `@tanstack/react-db` 1.0.0-rc.1.5.**
   The ssr example also moves `@tanstack/react-router-with-db` to
   `^1.0.0-rc.1`, because 0.1.0 cannot be installed beside the release
-  candidate. No example source changed (ADR-0024 amendment).
+  candidate. No example source changed. On 1.0, if the first WebSocket dial of
+  chat or multi-do fails, the page must be reloaded. On 0.9 it recovered by
+  itself (ADR-0024 amendment, ADR-0028 D2).
 - **BREAKING (raw clients only):** the server rejects an insert or update
   whose `cols` carry the primary key with a value different from the op
   `key`, answering with a `VALIDATION` rejection before `authorize` runs.
@@ -222,62 +247,15 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
-- **A row that moves between two on-demand queries is not seen gone in between.**
-  The changes of one broadcast to one collection are now applied in one step.
-- **A server render does not use a read whose query was released.** The answer of
-  such a read could put a row that was deleted in the meantime into the next query.
-- **A server-rendered page can no longer leave out or keep rows for good.** A
-  collection that the render created but did not load could stay without its older
-  rows. An on-demand query mounted later could show a row that was deleted after
-  the render. A page that arrived late could bring back deleted rows. A column added
-  after the render never reached the browser.
-- **A limited on-demand query keeps the right rows after a change.** When a row
-  moved out of the window, e.g. by an update of the column in its `orderBy`, the
-  query could keep that row and miss the one that took its place, with no error.
-  Each request with a limit now reads its rows again. Two queries with the same
-  limit still share one subscription, and the second one reads its own page.
-- **`reload()` no longer brings back a deleted row.** This happened when the row
-  arrived while a local write was in flight and was deleted before the reload. A
-  snapshot now replaces all rows of an eager collection in one commit.
-- **A row replaced while a local write is in flight shows its last value.** A
-  second `INSERT OR REPLACE` of the row left the collection with the first value and
-  with no error. A change that cannot be applied now ends the collection's live
-  feed with an error, and nothing that arrived with it is applied.
-- **A client keeps up with an object whose storage was recreated.** The place of a
-  subscription names its log, so a place in the old log is never taken for one in
-  the new log, whatever their numbers are.
-- **A reconnect after the change log was emptied by its age limit** no longer loads
-  everything again when nothing was missed.
-- **Deleting an object's storage reconnects its clients.** After
-  `storage.deleteAll()` a connected client kept the rows of the old storage and
-  got no changes. The object now closes such sockets when it wakes.
-- **A write is never sent again to a recreated object.** If the storage of a
-  Durable Object was replaced while a write was in flight, the client sent the
-  write to the new storage, where nothing remembered it. An old "clear the room"
-  could delete new messages. The hello now names the object's log, and a write is
-  sent again only to the log it was first sent to. Otherwise it ends with
-  `ConnectionLostError`.
-- **A write runs at most once per `txId`, also across a restart.** A command that
-  awaited when the Durable Object restarted ran a second time when the client
-  sent it again, so it could write its rows twice. A command now reserves its
-  `txId` before it runs. If the object restarts before it settles, the resend runs
-  nothing and the call ends with `ConnectionLostError` (`OUTCOME_UNKNOWN` on the
-  wire). A mutation's
-  receipt is now stored in the same transaction as its writes. A command whose
-  result is too large to store (about 2 MB) is rejected with `NON_SERIALIZABLE`;
-  it used to get no reply.
-- **What a command wrote reaches clients when the command fails.** A command
-  that deleted rows and then threw, or returned a result the wire cannot carry,
-  was rejected without a broadcast, so connected clients kept the deleted rows.
-  Its writes are now broadcast on every exit. A command is still not
-  all-or-nothing: what it wrote before the throw stays written.
-- **A lost frame ends the connection instead of leaving wrong rows.** The
-  server swallowed an error from `send`, and the client ignored a frame it could
-  not decode. The frames after it still arrived, so the client looked up to date
-  with a change missing. The server now closes that socket with 1011, and the
-  client drops it. The normal reconnect then fetches what was missed. The client
-  ignores text messages, which are never frames, so a keepalive `ping` and
-  `pong` of your own is unaffected.
+- **A row that left a table without a `DELETE` statement stayed on clients.**
+  `INSERT OR REPLACE` that took away another row (the one holding a conflicting
+  `UNIQUE` value), and an `UPDATE` of the primary key, logged only the new key.
+  Subscribers kept the old row until their next full snapshot. The first is
+  fixed by `PRAGMA recursive_triggers = ON`, by default over a bare
+  `DurableObject` and with `configure({ recursiveTriggers: true })` over another
+  host; a trigger of your own that writes the table it watches now runs itself.
+  The second is fixed by a fourth trigger per collection. Rows left behind
+  before this release stay until the client takes a fresh snapshot.
 - **SSR: a render answers every read an on-demand collection makes.** A
   render failed when a query was answered by a fetch: a request that an
   earlier query covers (for example a list and a detail row of one table), on
@@ -298,7 +276,7 @@ While pre-1.0, the public API may change between 0.x releases.
   `inArray` over every join key, so a join over more than 100 keys hit this
   (ADR-0013 amendment).
 - **A query over one of Durable Object SQLite's limits is now refused**
-  (`UNSUPPORTED_QUERY` or `LIMIT`) instead of
+  (`reset`, an empty page, or a rejected `readSyncSnapshot`) instead of
   hanging. The limits are bound parameters, expression depth, statement
   length, value size, ORDER BY terms, and a LIKE pattern over 50 bytes. The
   same applies to a `limit` or `offset` of 2^63 or more, a bigint comparison
@@ -369,7 +347,7 @@ While pre-1.0, the public API may change between 0.x releases.
   such a column. A `sub` gets `reset` with nothing registered, a `fetch` gets
   an empty page, and `readSyncSnapshot` rejects (over RPC with a plain `Error`
   whose message starts with `UnsupportedPredicateError:`). The server logs one
-  line. Until refusals are made loud, the app sees such a query as no results.
+  line. The app sees such a query as no results, and in 1.0 as an error.
   A name in another letter case than the declared one (`BODY` for `body`) and
   `rowid` are refused too. Before, SQLite read an unknown name as a string, so
   the snapshot held every row or none and disagreed with the deltas. A
@@ -415,9 +393,6 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Tests
 
-- The suite has no expected failures. The last ten pinned two accepted limits,
-  text order by locale and a `txId` that another party holds, which
-  `docs/contract.md` lists under "Not promised".
 - Known bugs are now pinned as expected failures (`it.fails`, tagged
   `bugbash <ID>`), so each fix flips its tests:
   - The single client cursor skips changes when the socket drops during a
