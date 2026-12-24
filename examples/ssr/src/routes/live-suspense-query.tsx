@@ -7,7 +7,7 @@
 // query IR — a new query identity, a new derived collection — which re-suspends
 // in the browser until it computes.
 
-import { eq } from "@tanstack/db"
+import { eq, type Transaction } from "@tanstack/db"
 import { useDbClient, useLiveSuspenseQuery } from "@tanstack/react-db"
 import { createFileRoute } from "@tanstack/react-router"
 import * as React from "react"
@@ -46,6 +46,12 @@ function SuspensePage() {
 
 function TodoRows({ openOnly }: { openOnly: boolean }) {
   const todos = useDbClient().collection(todosCollection)
+  const [error, setError] = React.useState("")
+  // Optimistic. If a write fails, the change is taken back, so say why.
+  const save = (tx: Transaction<any>) => {
+    setError("")
+    tx.when("settled").catch((e: Error) => setError(`Could not save: ${e.message}`))
+  }
   // Config-object form: the derived query identity is the structured IR, so
   // flipping `openOnly` swaps in a new live query rather than reusing rows.
   const { data, health } = useLiveSuspenseQuery({
@@ -73,13 +79,14 @@ function TodoRows({ openOnly }: { openOnly: boolean }) {
               <input
                 type="checkbox"
                 checked={!!t.done}
-                onChange={() => todos.update(t.id, (d) => void (d.done = d.done ? 0 : 1))}
+                onChange={() => save(todos.update(t.id, (d) => void (d.done = d.done ? 0 : 1)))}
               />{" "}
               {t.text}
             </label>
           </li>
         ))}
       </ul>
+      {error && <p role="alert">{error}</p>}
     </>
   )
 }
