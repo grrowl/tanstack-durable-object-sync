@@ -743,7 +743,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           refuseLongId(frame.fetchId)
           const read = this.#compileRead(frame)
           this.#broadcaster.flushOne(ws)
-          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: read(), seq: String(currentSeq(this.#sql)) })
+          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: read() })
         } catch (e) {
           this.#refuseRead(ws, "fetch", frame.fetchId, e)
         }
@@ -873,7 +873,6 @@ export function Syncable<Env = unknown, TUser = unknown>() {
 
         // Apply all ops in one synchronous transaction (atomic with the trigger
         // rows and the receipt). A handler that returns a Promise is a programming error.
-        let commitSeq!: string
         try {
           this.ctx.storage.transactionSync(() => {
             for (const op of f.ops) {
@@ -888,8 +887,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
                 )
               }
             }
-            commitSeq = String(currentSeq(this.#sql))
-            recordTx(this.#sql, f.txId, true, commitSeq, null, null, null)
+            recordTx(this.#sql, f.txId, true, null, null, null)
           })
         } catch (e) {
           // Log full detail server-side; send only a generic message to the client
@@ -905,7 +903,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // coalescer tick.
         this.#drainAndBroadcast()
         this.#broadcaster.flushOne(ws)
-        this.#send(ws, { t: "committed", txId: f.txId, seq: commitSeq })
+        this.#send(ws, { t: "committed", txId: f.txId })
 
         // Fire-and-forget post-commit hooks AFTER the receipt — never on the
         // client's critical path. Each runs under `waitUntil` (keeps the DO alive
@@ -965,15 +963,14 @@ export function Syncable<Env = unknown, TUser = unknown>() {
 
         // The receipt must hold the result, or a resend could not be answered. A
         // result that cannot be stored is an error, though the command did run.
-        const commitSeq = String(currentSeq(this.#sql))
         try {
-          recordTx(this.#sql, f.txId, true, commitSeq, null, null, encodeResult(result))
+          recordTx(this.#sql, f.txId, true, null, null, encodeResult(result))
         } catch (e) {
           return this.#rejectTx(ws, f.txId, `non-serializable command result: ${errorMessage(e)}`, "NON_SERIALIZABLE")
         }
         this.#drainAndBroadcast()
         this.#broadcaster.flushOne(ws)
-        this.#send(ws, { t: "committed", txId: f.txId, seq: commitSeq, result })
+        this.#send(ws, { t: "committed", txId: f.txId, result })
       }
 
       /** At most one attempt per txId (ADR-0025). A txId whose attempt is still
@@ -1028,7 +1025,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        *  which stay, so they are broadcast here as on success, this socket's deltas
        *  first. A mutation has rolled back, so it usually has nothing to drain. */
       #rejectTx(ws: WebSocket, txId: string, message: string, code?: string): void {
-        recordTx(this.#sql, txId, false, null, message, code ?? null, null)
+        recordTx(this.#sql, txId, false, message, code ?? null, null)
         this.#drainAndBroadcast()
         this.#broadcaster.flushOne(ws)
         this.#send(ws, { t: "rejected", txId, error: code ? { code, message } : { message } })
@@ -1040,7 +1037,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
           // waited on an in-flight attempt replays right after that commit, while the
           // commit's delta for this socket is still in the coalescer.
           this.#broadcaster.flushOne(ws)
-          this.#send(ws, { t: "committed", txId, seq: seen.cursor ?? "0", result: decodeResult(seen.result) })
+          this.#send(ws, { t: "committed", txId, result: decodeResult(seen.result) })
         } else {
           // Shape the replay exactly like #rejectTx's original frame — with the
           // persisted code when there was one (issue #21) — so a retrying client's
@@ -1213,9 +1210,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // included), so a read that throws has sent the client nothing to undo.
         const rows = read()
         if (token != null) this.#send(ws, { t: "reset", sub: frame.subId })
-        for (const row of rows) {
-          this.#send(ws, { t: "snap", sub: frame.subId, key: row[coll.pk], row, seq })
-        }
+        for (const row of rows) this.#send(ws, { t: "snap", sub: frame.subId, row })
         this.#send(ws, { t: "snap-end", sub: frame.subId, seq })
       }
 
@@ -1255,9 +1250,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         for (const [key, change] of latest) {
           const row = hydrated.get(key)
           if (change.op === "delete" || !row || !sub.predicate(row)) {
-            this.#send(ws, { t: "d", sub: sub.subId, key, op: "delete", seq })
+            this.#send(ws, { t: "d", sub: sub.subId, key, op: "delete" })
           } else {
-            this.#send(ws, { t: "d", sub: sub.subId, key, op: change.op, cols: row, seq })
+            this.#send(ws, { t: "d", sub: sub.subId, key, op: change.op, cols: row })
           }
         }
         this.#send(ws, { t: "uptodate", seq, sub: sub.subId })

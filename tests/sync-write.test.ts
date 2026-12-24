@@ -1,8 +1,8 @@
-import { SELF } from "cloudflare:test"
+import { env, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello } from "./hello.ts"
 
 // WHY: the write path is the inversion's core. These pin the ADR-0002
 // invariants directly on the wire:
@@ -78,7 +78,6 @@ describe("write path: single-stream confirmation (M3)", () => {
     expect(delta.cols).toEqual({ id: "a", body: "hi" })
     const committed = frames[cIdx] as Extract<ServerFrame, { t: "committed" }>
     expect(committed.txId).toBe("tx1")
-    expect(BigInt(committed.seq)).toBeGreaterThan(0n)
     ws.close()
   })
 
@@ -97,12 +96,14 @@ describe("write path: single-stream confirmation (M3)", () => {
 
     send(ws, mut)
     const first = await collectUntil(ws, (f) => f.t === "committed")
-    const firstSeq = (first.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
+    const before = await head(env.SYNC_DO.get(env.SYNC_DO.idFromName("w-dedup")))
 
     send(ws, mut) // identical retry
     const second = await collectUntil(ws, (f) => f.t === "committed")
-    // Same receipt seq, and no second insert delta (the retry didn't re-run).
-    expect((second.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq).toBe(firstSeq)
+    // The same receipt, and no second insert (the retry didn't re-run).
+    expect(first.at(-1)).toMatchObject({ t: "committed", txId: "dup" })
+    expect(second.at(-1)).toMatchObject({ t: "committed", txId: "dup" })
+    expect(await head(env.SYNC_DO.get(env.SYNC_DO.idFromName("w-dedup")))).toBe(before)
     expect(second.some((f) => f.t === "d")).toBe(false)
     ws.close()
   })

@@ -194,9 +194,6 @@ describe("runSyncedWrite (ADR-0006) — server-originated writes", () => {
     expect(new Set(deltas.map((d) => d.key))).toEqual(new Set(["m1", "m2", "m3"]))
     const m2 = deltas.find((d) => d.key === "m2")!
     expect((m2.cols as { body: string }).body).toBe("two!")
-    // All deltas carry the single batch seq == the uptodate seq (one position).
-    const up = frames.find((f) => f.t === "uptodate") as Extract<ServerFrame, { t: "uptodate" }>
-    for (const d of deltas) expect(d.seq).toBe(up.seq)
     ws.close()
   })
 

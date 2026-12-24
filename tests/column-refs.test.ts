@@ -67,7 +67,7 @@ async function sub(ws: WebSocket, body: Sent): Promise<{ keys: Array<string>; en
   )
   const last = frames.at(-1)!
   if (last.t === "error") expect(last).toMatchObject({ request: "sub", id: "s1" })
-  const keys = frames.filter((x) => x.sub === "s1" && (x.t === "snap" || x.t === "d")).map((x) => x.key!)
+  const keys = frames.filter((x) => x.sub === "s1" && (x.t === "snap" || x.t === "d")).map((x) => (x.t === "snap" ? (x.row as { id: string }).id : x.key!))
   return { keys, end: last.t === "error" ? last.code : last.t }
 }
 

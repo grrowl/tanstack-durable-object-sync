@@ -148,17 +148,17 @@ describe("ids over 256 UTF-8 bytes are refused with their own reply (ADR-0012 am
     const mutTx = "m".repeat(300)
     const callTx = "c".repeat(300)
     await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
-      const row = "INSERT INTO _sync_seen_tx(tx_id, ok, cursor, error, error_code, result, ts) VALUES (?, 1, ?, NULL, NULL, ?, ?)"
-      s.storage.sql.exec(row, mutTx, "7", null, Date.now())
-      s.storage.sql.exec(row, callTx, "7", encodeResult({ ok: true }), Date.now())
+      const row = "INSERT INTO _sync_seen_tx(tx_id, ok, error, error_code, result, ts) VALUES (?, 1, NULL, NULL, ?, ?)"
+      s.storage.sql.exec(row, mutTx, null, Date.now())
+      s.storage.sql.exec(row, callTx, encodeResult({ ok: true }), Date.now())
     })
     send(ws, insert(mutTx, "a"))
     send(ws, { t: "call", txId: callTx, name: "clearMessages", args: null })
     await r.until((f) => f.txId === callTx)
     const mutFrames = r.frames.filter((f) => f.txId === mutTx)
     expect(mutFrames).toHaveLength(1)
-    expect(mutFrames[0]).toMatchObject({ t: "committed", txId: mutTx, seq: "7" })
-    expect(r.frames.find((f) => f.txId === callTx)).toEqual({ t: "committed", txId: callTx, seq: "7", result: { ok: true } })
+    expect(mutFrames[0]).toMatchObject({ t: "committed", txId: mutTx })
+    expect(r.frames.find((f) => f.txId === callTx)).toEqual({ t: "committed", txId: callTx, result: { ok: true } })
     expect(await query(room, "SELECT id FROM messages")).toEqual([]) // replayed, not run
     ws.close()
   })

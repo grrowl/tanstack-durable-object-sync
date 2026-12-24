@@ -85,7 +85,7 @@ describe("reconnect window (drop → demand-driven connect before the timer)", (
     expect(resub!.token).toEqual({ logId: "log-1", seq: "5" })
 
     // Settle the in-flight mutation cleanly, then shut down.
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "tx1", seq: "6" } satisfies ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "tx1" } satisfies ServerFrame) })
     await mut
     t.close()
   })

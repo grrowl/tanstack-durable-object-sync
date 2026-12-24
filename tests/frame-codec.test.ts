@@ -18,12 +18,12 @@ const clientFrames: Array<ClientFrame> = [
 ]
 
 const serverFrames: Array<ServerFrame> = [
-  { t: "snap", sub: "s1", key: "a", row: { id: "a", body: "hi", n: 1 }, seq: "1" },
+  { t: "snap", sub: "s1", row: { id: "a", body: "hi", n: 1 } },
   { t: "snap-end", sub: "s1", seq: "1" },
-  { t: "d", sub: "s1", key: "a", op: "update", cols: { body: "yo" }, seq: "2" },
-  { t: "d", sub: "s1", key: "a", op: "delete", seq: "3" },
+  { t: "d", sub: "s1", key: "a", op: "update", cols: { body: "yo" } },
+  { t: "d", sub: "s1", key: "a", op: "delete" },
   { t: "uptodate", seq: "3" },
-  { t: "committed", txId: "tx1", seq: "4", result: { ok: true } },
+  { t: "committed", txId: "tx1", result: { ok: true } },
   { t: "rejected", txId: "tx2", error: { code: "FORBIDDEN", message: "nope" } },
   { t: "reset", sub: "s1" },
 ]
@@ -43,7 +43,6 @@ describe("frame codec", () => {
     const f: ServerFrame = {
       t: "snap",
       sub: "s",
-      key: "k",
       row: {
         when: new Date(1_700_000_000_000),
         bytes: new Uint8Array([1, 2, 3]),
@@ -51,7 +50,6 @@ describe("frame codec", () => {
         bad: NaN,
         nested: { a: [1, 2, 3], b: "z" },
       },
-      seq: "9",
     }
     const r = codec.decode(codec.encode(f)) as Extract<ServerFrame, { t: "snap" }>
     const row = r.row as Record<string, unknown>
@@ -71,9 +69,7 @@ describe("frame codec", () => {
     const f: ServerFrame = {
       t: "snap",
       sub: "s",
-      key: "k",
       row: { payload: new Uint8Array([1, 2, 254]).buffer },
-      seq: "1",
     }
     const encoded = codec.encode(f)
     const r = codec.decode(encoded) as Extract<ServerFrame, { t: "snap" }>
@@ -90,7 +86,7 @@ describe("frame codec", () => {
   it("carries every bigint of 64 bits, signed or unsigned, and refuses a wider one", () => {
     // MessagePack writes the low 64 bits, so 2^64 used to arrive as 0.
     const result = [-(2n ** 63n), 2n ** 63n - 1n, 2n ** 64n - 1n]
-    const f: ServerFrame = { t: "committed", txId: "t", seq: "1", result }
+    const f: ServerFrame = { t: "committed", txId: "t", result }
     expect(codec.decode(codec.encode(f))).toEqual(f)
     for (const wide of [2n ** 64n, -(2n ** 63n) - 1n]) {
       expect(() => codec.encode({ ...f, result: { n: [wide] } })).toThrow(/cannot encode a bigint/)

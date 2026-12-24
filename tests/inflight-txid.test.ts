@@ -5,7 +5,7 @@ import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { GatedApi, GatedTestDO } from "./test-worker.ts"
 import { silent } from "./handlers.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello } from "./hello.ts"
 
 // WHY: a txId runs its handler at most once, even when a second frame for it
 // arrives while the first is still in flight (ADR-0025 amendment). `authorize`
@@ -104,7 +104,8 @@ describe("an in-flight txId runs once; a duplicate replays its outcome (ADR-0025
 
     const [a, b] = await Promise.all([r1, r2])
     expect(a).toMatchObject({ t: "committed", txId: "T" })
-    expect(b).toMatchObject({ t: "committed", txId: "T", seq: (a as { seq: string }).seq })
+    expect(b).toMatchObject({ t: "committed", txId: "T" })
+    expect(await head(stub(room))).toBe("1") // one insert
     const rows = await runInDurableObject(stub(room), (_i, s) => Array.from(s.storage.sql.exec("SELECT id FROM gated")))
     expect(rows).toEqual([{ id: "row" }])
     ws1.close()

@@ -95,7 +95,7 @@ async function visit(syncMode: "eager" | "on-demand", rows: Array<Msg>, flow: Fl
   const answer = (next: Array<Msg>) =>
     act(async () => {
       const { subId } = sockets[0]!.sent.find((f) => f.t === "sub") as Extract<ClientFrame, { t: "sub" }>
-      for (const row of next) sockets[0]!.frame({ t: "snap", sub: subId, key: row.id, row, seq: "9" })
+      for (const row of next) sockets[0]!.frame({ t: "snap", sub: subId, row })
       sockets[0]!.frame({ t: "snap-end", sub: subId, seq: "9" })
       await new Promise((r) => setTimeout(r, 20))
     })

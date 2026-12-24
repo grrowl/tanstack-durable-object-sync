@@ -77,7 +77,7 @@ describe("compaction + dedup GC (M7)", () => {
       setup(sql)
       const now = 1_000_000_000
       const ins = (tx: string, ts: number) =>
-        sql.exec("INSERT INTO _sync_seen_tx(tx_id,ok,cursor,error,result,ts) VALUES(?,1,'1',null,null,?)", tx, ts)
+        sql.exec("INSERT INTO _sync_seen_tx(tx_id,ok,error,result,ts) VALUES(?,1,null,null,?)", tx, ts)
       ins("old", now - 7_200_000) // 2h old
       ins("recent", now - 60_000) // 1m old
       sweepDedup(sql, 3_600_000, now) // 1h retention

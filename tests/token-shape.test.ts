@@ -2,7 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello, tokenAt } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
 // WHY (docs/contract.md line 5): the server resumes a subscription only from a
 // token that proves its rows. A token has one spelling, so what the server
@@ -44,8 +44,8 @@ const send = (ws: WebSocket, f: Record<string, unknown>): void => ws.send(codec.
 async function seeded(room: string): Promise<{ ws: WebSocket; seq: string }> {
   const ws = await openWs(room)
   send(ws, { t: "mut", txId: `${room}-t1`, collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-  const frames = await collectUntil(ws, (f) => f.t === "committed")
-  return { ws, seq: (frames.at(-1) as Extract<ServerFrame, { t: "committed" }>).seq }
+  await collectUntil(ws, (f) => f.t === "committed")
+  return { ws, seq: await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room))) }
 }
 
 const storedSubIds = (room: string): Promise<Array<string>> =>

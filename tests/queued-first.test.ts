@@ -1,8 +1,8 @@
-import { SELF } from "cloudflare:test"
+import { env, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello, tokenAt } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
 // WHY: what a socket receives is in log order. A snapshot or a catch-up reads the
 // object as it is now, so the changes still queued for that socket must go first, or
@@ -57,13 +57,13 @@ describe("queued deltas go before a new subscription's answer", () => {
     // A confirmed write gives a position to resume from.
     send(ws1, { t: "mut", txId: "tx-m", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "hi" } }] })
     await waitFor(() => f1.some((f) => f.t === "committed"))
-    const s1 = (f1.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
+    const s1 = await head(env.SLOW_DO.get(env.SLOW_DO.idFromName(room)))
 
     // ws2 writes to `files`: ws1's delta for it is enqueued but NOT flushed
     // (SlowTickDO's coalescer never ticks inside this test).
     send(ws2, { t: "mut", txId: "tx-f", collection: "files", ops: [{ type: "insert", key: "x", cols: { id: "x", name: "doc" } }] })
     await waitFor(() => f2.some((f) => f.t === "committed"))
-    const s2 = (f2.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
+    const s2 = await head(env.SLOW_DO.get(env.SLOW_DO.idFromName(room)))
     expect(BigInt(s2)).toBeGreaterThan(BigInt(s1))
 
     // The same socket now opens a messages catch-up from S1, which ends at the
@@ -94,7 +94,6 @@ describe("queued deltas go before a new subscription's answer", () => {
     // Buffered, unflushed files delta on ws1 (originating socket is ws2).
     send(ws2, { t: "mut", txId: "tx-f2", collection: "files", ops: [{ type: "insert", key: "y", cols: { id: "y", name: "img" } }] })
     await waitFor(() => f2.some((f) => f.t === "committed"))
-    const s2 = (f2.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq
 
     // A sub with no token gets a snapshot as of the current seq.
     const before = f1.length

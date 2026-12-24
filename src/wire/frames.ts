@@ -93,16 +93,16 @@ export type ServerFrame =
   | { t: "hello"; v: number; logId: string }
   // Every row a subscription matches, then a boundary: the client replaces what
   // the subscription held, and its token becomes `seq`.
-  | { t: "snap"; sub: string; key: unknown; row: unknown; seq: Cursor }
+  | { t: "snap"; sub: string; row: unknown }
   | { t: "snap-end"; sub: string; seq: Cursor }
   // The latest state of a changed row, whole; `cols` is absent for a delete.
-  | { t: "d"; sub: string; key: unknown; op: RowOp; cols?: Record<string, unknown>; seq: Cursor }
+  | { t: "d"; sub: string; key: unknown; op: RowOp; cols?: Record<string, unknown> }
   // Batch boundary: the client applies the deltas before it. With `sub`, that one
   // subscription's catch-up is complete. Without, a broadcast is, for every
   // subscription that is already live on this socket.
   | { t: "uptodate"; seq: Cursor; sub?: string }
   // Mutation receipt (the no-subscription-match path lives here; ADR-0002 C1/C2).
-  | { t: "committed"; txId: TxId; seq: Cursor; result?: unknown }
+  | { t: "committed"; txId: TxId; result?: unknown }
   | { t: "rejected"; txId: TxId; error: { code?: string; message: string } }
   // The one answer to a `sub` or `fetch` the server could not serve. `id` is the
   // subId or the fetchId. A refused sub is not registered.
@@ -110,7 +110,7 @@ export type ServerFrame =
   // The token cannot prove this subscription's rows; a snapshot follows.
   | { t: "reset"; sub: string }
   // Response to a `fetch`: the page's rows, in one frame (no live sub).
-  | { t: "page"; fetchId: string; rows: Array<unknown>; seq: Cursor }
+  | { t: "page"; fetchId: string; rows: Array<unknown> }
 
 export type Frame = ClientFrame | ServerFrame
 export type FrameTag = Frame["t"]

@@ -83,7 +83,7 @@ async function expectNoDeltaFor(ws: WebSocket, key: string): Promise<void> {
   expect(after.filter((f) => f.t === "d")).toEqual([])
 }
 const snapKeys = (frames: Array<ServerFrame>, sub: string): Array<string> =>
-  frames.flatMap((f) => (f.t === "snap" && f.sub === sub ? [f.key as string] : [])).sort()
+  frames.flatMap((f) => (f.t === "snap" && f.sub === sub ? [(f.row as { id: string }).id] : [])).sort()
 const pageIds = (frames: Array<ServerFrame>): Array<string> =>
   frames.flatMap((f) => (f.t === "page" ? (f.rows as Array<{ id: string }>).map((row) => row.id) : [])).sort()
 

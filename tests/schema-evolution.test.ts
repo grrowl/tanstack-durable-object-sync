@@ -94,7 +94,7 @@ describe("author-owned schema evolution (ADR-0007)", () => {
       expect(cols).toContain("error_code")
       // Pre-migration rows replay code-less; post-migration writes carry the code.
       expect(lookupTx(sql, "old")).toMatchObject({ ok: false, error: "boom", errorCode: null })
-      recordTx(sql, "new", false, null, "invalid", "VALIDATION", null)
+      recordTx(sql, "new", false, "invalid", "VALIDATION", null)
       expect(lookupTx(sql, "new")).toMatchObject({ error: "invalid", errorCode: "VALIDATION" })
     })
   })

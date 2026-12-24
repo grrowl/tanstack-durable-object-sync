@@ -87,7 +87,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
 
     fakes[0]!.emit("close", { code: 1006 })
     await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T1", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T1" } as ServerFrame) })
     await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -123,7 +123,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     expect(settled).toBe(false) // still pending — held for the dedup answer
 
     // The server's dedup replay answers committed → the promise resolves (no rollback).
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T2", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T2" } as ServerFrame) })
     await expect(outcome).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -177,7 +177,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     t.unsubscribe("s1")
     await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
     expect(fakes[1]!.sent.map((f) => f.t)).toEqual(["mut"]) // and no sub without an owner
-    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T5", seq: "1" } as ServerFrame) })
+    fakes[1]!.emit("message", { data: codec.encode({ t: "committed", txId: "T5" } as ServerFrame) })
     await expect(p).resolves.toEqual({ result: undefined })
     t.close()
   })
@@ -207,7 +207,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
     expect((second as MutationRejectedError).code).toBe("DUPLICATE_TXID")
 
     // The FIRST waiter still settles from its receipt — not evicted by the second.
-    fake.emit("message", { data: codec.encode({ t: "committed", txId: "DUP", seq: "1" } as ServerFrame) })
+    fake.emit("message", { data: codec.encode({ t: "committed", txId: "DUP" } as ServerFrame) })
     await expect(first).resolves.toEqual({ result: undefined })
     t.close()
   })

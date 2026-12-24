@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import { type ClientFrame, PROTOCOL_VERSION, type ServerFrame, type Token } from "../src/wire/frames.ts"
 
@@ -12,6 +13,13 @@ const logIds = new WeakMap<WebSocket, string>()
 /** A token at `seq` in the log at the other end of `ws`, which has said hello. */
 export function tokenAt(ws: WebSocket, seq: string): Token {
   return { logId: logIds.get(ws)!, seq }
+}
+
+/** The last position the object at `stub` gave out. A replayed write leaves it alone. */
+export function head(stub: DurableObjectStub): Promise<string> {
+  return runInDurableObject(stub, (_i, s) =>
+    String(s.storage.sql.exec<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name='_sync_changes'").toArray()[0]?.seq ?? 0),
+  )
 }
 
 /** Accept a raw client socket and exchange hellos. Resolves with the log id. */

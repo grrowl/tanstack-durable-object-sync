@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import { defineSync } from "../src/server/registry.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, MutOp, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello } from "./hello.ts"
+import { head, sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 const receipt = (frame: ServerFrame): boolean => frame.t === "committed" || frame.t === "rejected"
@@ -155,8 +155,10 @@ describe("mutation pk agrees with the op key (ADR-0025)", () => {
     send(writer, { t: "mut", txId: "pk-dedup", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "seed" } }] })
     const first = (await collectUntil(writer, receipt)).at(-1)!
     expect(first.t).toBe("committed")
+    const before = await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))
     send(writer, { t: "mut", txId: "pk-dedup", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "b", body: "changed" } }] })
-    expect((await collectUntil(writer, receipt)).at(-1)).toMatchObject({ t: "committed", txId: "pk-dedup", seq: (first as { seq: string }).seq })
+    expect((await collectUntil(writer, receipt)).at(-1)).toMatchObject({ t: "committed", txId: "pk-dedup" })
+    expect(await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)))).toBe(before) // answered, not run again
     expect((await state(room)).rows).toEqual([{ id: "a", body: "seed" }])
     writer.close()
   })

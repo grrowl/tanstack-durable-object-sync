@@ -62,7 +62,7 @@ describe("filtered subscriptions (M5)", () => {
     send(ws, { t: "sub", subId: "s1", collection: "messages", where: whereEq("body", "x") })
     const frames = await collectUntil(ws, (f) => f.t === "snap-end")
     const snaps = frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap")
-    expect(snaps.map((s) => s.key)).toEqual(["a"]) // only the matching row
+    expect(snaps.map((s) => (s.row as { id: string }).id)).toEqual(["a"]) // only the matching row
     ws.close()
   })
 

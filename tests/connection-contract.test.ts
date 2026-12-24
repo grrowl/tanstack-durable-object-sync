@@ -591,7 +591,7 @@ describe("a write is sent again only to the log it was first sent to", () => {
     expect(e).toBeInstanceOf(ConnectionLostError)
     expect(e.message).toMatch(/log changed/)
     expect(sockets[1]!.sent.slice(1)).toEqual([mut("new")])
-    sockets[1]!.frame({ t: "committed", txId: "new", seq: "1" })
+    sockets[1]!.frame({ t: "committed", txId: "new" })
     await unsent
     t.close()
   })

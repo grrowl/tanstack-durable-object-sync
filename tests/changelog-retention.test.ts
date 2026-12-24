@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { initSchema, pruneChanges, readChangesSince } from "../src/server/changes.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
-import { sayHello, tokenAt } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
 // WHY: `_sync_changes` is bounded only by key-cardinality (compaction), so it
 // grows unbounded as keys accumulate. ADR-0009 adds age-based retention: prune
@@ -105,13 +105,11 @@ function collectUntil(ws: WebSocket, done: (f: ServerFrame) => boolean, timeoutM
 }
 
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))
-const committedSeq = (frames: Array<ServerFrame>, txId: string): string =>
-  (frames.find((f) => f.t === "committed" && f.txId === txId) as Extract<ServerFrame, { t: "committed" }>).seq
 const doFor = (room: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
 const settled = (f: ServerFrame): boolean => f.t === "snap-end" || f.t === "uptodate"
 const hasReset = (frames: Array<ServerFrame>, sub: string) => frames.some((f) => f.t === "reset" && f.sub === sub)
 const snapKeys = (frames: Array<ServerFrame>, sub: string) =>
-  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap" && f.sub === sub).map((f) => f.key)
+  frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap" && f.sub === sub).map((f) => (f.row as { id: string }).id)
 
 describe("reconnect gate after retention prune (ADR-0009)", () => {
   it("EMPTY changelog + stale token -> reset + full snapshot; a token at the head catches up", async () => {
@@ -125,8 +123,8 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const c1 = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const cursor = committedSeq(c1, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const cursor = await head(doFor(room))
 
     // Simulate a retention prune that emptied the log (the row's age exceeded the
     // window). The `messages` table still holds 'a' — only the changelog is gone.
@@ -153,8 +151,8 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const ca = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const early = committedSeq(ca, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const early = await head(doFor(room))
     send(ws, { t: "mut", txId: "t2", collection: "messages", ops: [{ type: "insert", key: "b", cols: { id: "b", body: "2" } }] })
     await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t2")
     send(ws, { t: "mut", txId: "t3", collection: "messages", ops: [{ type: "insert", key: "c", cols: { id: "c", body: "3" } }] })
@@ -179,8 +177,8 @@ describe("reconnect gate after retention prune (ADR-0009)", () => {
     await collectUntil(ws, (f) => f.t === "snap-end")
 
     send(ws, { t: "mut", txId: "t1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "1" } }] })
-    const ca = await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
-    const sa = committedSeq(ca, "t1")
+    await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t1")
+    const sa = await head(doFor(room))
     send(ws, { t: "mut", txId: "t2", collection: "messages", ops: [{ type: "insert", key: "b", cols: { id: "b", body: "2" } }] })
     await collectUntil(ws, (f) => f.t === "committed" && f.txId === "t2")
 

@@ -81,7 +81,7 @@ describe("bounded ORDER BY breaks ties by row key like @tanstack/db (bugbash F4-
         send(ws, { t: "sub", subId: "s1", collection: "messages", orderBy: orderBy(direction, nulls), limit: K })
         const frames = await collectUntil(ws, (f) => f.t === "snap-end")
         ws.close()
-        const got = frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap").map((f) => f.key as string)
+        const got = frames.filter((f): f is Extract<ServerFrame, { t: "snap" }> => f.t === "snap").map((f) => (f.row as { id: string }).id)
         expect(got).toEqual(await tanstackWindow(rows, direction, nulls))
         expect(got).toEqual(["10", "9", "a"])
       })

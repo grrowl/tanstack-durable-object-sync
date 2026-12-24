@@ -38,11 +38,11 @@ export function initSchema(sql: SqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_meta (k TEXT PRIMARY KEY, v TEXT)`)
   // The log's id: made once with the storage, never per wake.
   sql.exec("INSERT OR IGNORE INTO _sync_meta(k,v) VALUES('log_id', ?)", crypto.randomUUID())
-  // Mutation/command dedup (exactly-once under retry). See dedup.ts.
+  // Mutation/command dedup (exactly-once under retry). See dedup.ts. A store from
+  // before 1.0 also has a `cursor` column, which nothing reads or writes now.
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_seen_tx (
               tx_id      TEXT PRIMARY KEY,
               ok         INTEGER NOT NULL,
-              cursor     TEXT,
               error      TEXT,
               error_code TEXT,
               result     TEXT,

@@ -16,7 +16,7 @@ async function stampOf(txId: string, then: (sql: SqlStorage, ts: number) => void
   const stub = env.SYNC_DO.get(env.SYNC_DO.idFromName(`dedup-bound-${crypto.randomUUID()}`))
   await runInDurableObject(stub, (_i, state) => {
     const sql = state.storage.sql
-    recordTx(sql, txId, false, null, "x", null, null)
+    recordTx(sql, txId, false, "x", null, null)
     const ts = sql.exec<{ ts: number }>("SELECT ts FROM _sync_seen_tx WHERE tx_id = ?", txId).one().ts
     then(sql, ts)
   })

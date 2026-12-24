@@ -68,8 +68,8 @@ export class Broadcaster {
       this.rawSend(
         ws,
         d.op === "delete"
-          ? { t: "d", sub: d.subId, key: d.key, op: "delete", seq: this.latestCursor }
-          : { t: "d", sub: d.subId, key: d.key, op: d.op, cols: d.cols, seq: this.latestCursor },
+          ? { t: "d", sub: d.subId, key: d.key, op: "delete" }
+          : { t: "d", sub: d.subId, key: d.key, op: d.op, cols: d.cols },
       )
     }
     m.clear()

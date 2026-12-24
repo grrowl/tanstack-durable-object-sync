@@ -6,7 +6,7 @@ import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
-import { sayHello, tokenAt } from "./hello.ts"
+import { head, sayHello, tokenAt } from "./hello.ts"
 
 // WHY: these tests pin three load-bearing invariants in the server's error paths:
 //   1. Atomicity — a failed mutation leaves no partial state; nothing is applied
@@ -328,8 +328,8 @@ describe("retention floor reconnect reset", () => {
     await collectUntil(ws, (f) => f.t === "committed")
 
     send(ws, { t: "mut", txId: "t2", collection: "messages", ops: [{ type: "insert", key: "b", cols: { id: "b", body: "beta" } }] })
-    const c2frames = await collectUntil(ws, (f) => f.t === "committed")
-    const secondSeq = Number((c2frames.find((f) => f.t === "committed") as Extract<ServerFrame, { t: "committed" }>).seq)
+    await collectUntil(ws, (f) => f.t === "committed")
+    const secondSeq = Number(await head(env.SYNC_DO.get(env.SYNC_DO.idFromName(room))))
 
     send(ws, { t: "mut", txId: "t3", collection: "messages", ops: [{ type: "insert", key: "c", cols: { id: "c", body: "gamma" } }] })
     await collectUntil(ws, (f) => f.t === "committed")

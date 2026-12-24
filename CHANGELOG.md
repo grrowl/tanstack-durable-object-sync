@@ -39,6 +39,8 @@ While pre-1.0, the public API may change between 0.x releases.
 - **BREAKING (raw clients only):** a `sub` frame carries `token: { logId, seq }`
   in place of `since`. The server resumes from it when it can prove the rows.
   Otherwise it sends `reset` and a snapshot. `reset` always names its subscription.
+  Only `snap-end` and `uptodate` carry a `seq` now. `committed`, `page`, `d` and
+  `snap` no longer do, and `snap` has no `key`, which is in its row.
 - **BREAKING: a server render hands over rows and no position.** The browser's
   first subscription takes a fresh snapshot that replaces the rendered rows. An
   on-demand collection drops them when it starts, and each mounted query loads its
