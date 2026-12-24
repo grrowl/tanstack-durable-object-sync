@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { TestApi } from "./test-worker.ts"
+import { silent } from "./handlers.ts"
 
 const room = (tag: string): string => `bbD-${tag}-${crypto.randomUUID()}`
 const stubFor = (r: string) => env.SYNC_DO.get(env.SYNC_DO.idFromName(r))
@@ -38,24 +39,12 @@ function transportFor(r: string, boundedSnapshots: Array<Array<Row>>): WebSocket
     },
   })
   const sub = t.subscribe.bind(t)
-  t.subscribe = (subId, coll, handler, where, orderBy, limit, since) => {
-    if (limit !== K) return sub(subId, coll, handler, where, orderBy, limit, since)
-    const snapshot: Array<Row> = []
-    return sub(subId, coll, {
-      ...handler,
-      onSnap(key, row) {
-        snapshot.push(row as Row)
-        handler.onSnap(key, row)
-      },
-      onSnapEnd() {
-        boundedSnapshots.push([...snapshot])
-        handler.onSnapEnd()
-      },
-      onRestart() {
-        snapshot.length = 0
-        handler.onRestart?.()
-      },
-    }, where, orderBy, limit, since)
+  t.subscribe = (subId, coll, handler, where, orderBy, limit) => {
+    const onSnapshot = (rows: Array<unknown>): void => {
+      if (limit === K) boundedSnapshots.push(rows as Array<Row>)
+      handler.onSnapshot(rows)
+    }
+    return sub(subId, coll, { ...handler, onSnapshot }, where, orderBy, limit)
   }
   return t
 }
@@ -158,9 +147,7 @@ describe(`F4 bounded snapshot vs TanStack comparator`, () => {
     const snapshots: Array<Array<Row>> = []
     const transport = transportFor(r, snapshots)
     try {
-      transport.subscribe("ties", "messages", {
-        onSnap() {}, onSnapEnd() {}, onDelta() {}, onUptodate() {}, onReset() {}, onError() {},
-      }, undefined, [{ expression: { type: "ref", path: ["body"] }, compareOptions: {
+      transport.subscribe("ties", "messages", silent(), undefined, [{ expression: { type: "ref", path: ["body"] }, compareOptions: {
         direction: "desc", nulls: "first", stringSort: "lexical",
       } }], K)
       await transport.connect()

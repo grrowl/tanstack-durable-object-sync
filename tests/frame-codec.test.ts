@@ -9,7 +9,7 @@ import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 // (ADR-0001 D1/D17).
 
 const clientFrames: Array<ClientFrame> = [
-  { t: "sub", subId: "s1", collection: "messages", since: "42" },
+  { t: "sub", subId: "s1", collection: "messages", token: { logId: "log-1", seq: "42" } },
   { t: "sub", subId: "s2", collection: "messages", limit: 50, offset: 0 },
   { t: "unsub", subId: "s1" },
   { t: "mut", txId: "tx1", collection: "messages", ops: [{ type: "insert", key: "a", cols: { id: "a", body: "hi" } }] },
@@ -26,7 +26,6 @@ const serverFrames: Array<ServerFrame> = [
   { t: "committed", txId: "tx1", seq: "4", result: { ok: true } },
   { t: "rejected", txId: "tx2", error: { code: "FORBIDDEN", message: "nope" } },
   { t: "reset", sub: "s1" },
-  { t: "reset" },
 ]
 
 const codec = createFrameCodec()

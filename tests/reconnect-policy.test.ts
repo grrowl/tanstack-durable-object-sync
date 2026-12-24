@@ -7,6 +7,7 @@ import {
   type WebSocketLike,
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY (ADR-0016, issues #25/#26): the DO's client-readable auth-rejection
@@ -18,10 +19,6 @@ import { answersHello } from "./hello.ts"
 // 4000-4999 close ends the transport (surfaced via onClosed) before the policy
 // is asked, and the default backs off exponentially with full jitter, resetting the attempt counter once a
 // connection has proven healthy by staying open (amendment 2026-11-17).
-
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   const start = Date.now()
@@ -87,7 +84,7 @@ describe("transport reconnect policy (ADR-0016)", () => {
         return openSocket(room)
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     expect(opens).toBe(1)
 
@@ -114,7 +111,7 @@ describe("transport reconnect policy (ADR-0016)", () => {
         return openSocket(room)
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await serverDrop(room, 1000, "drop")
     await waitFor(() => opens >= 2)
@@ -174,7 +171,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     expect(fakes.length).toBe(1)
 
@@ -226,7 +223,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     expect(opens).toBe(1)
 
@@ -264,7 +261,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     fakes[0]!.emit("close", { code: 1006 }) // transient: retry timer armed for +50ms
@@ -292,7 +289,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     fakes[0]!.emit("close", { code: 1006 }) // retry armed for +30ms
     t.close() // the app shut the transport down before the timer fired
@@ -302,8 +299,9 @@ describe("reconnect attempt counter (drives the backoff)", () => {
   })
 
   it("a stale socket's late close event cannot detach the live socket", async () => {
-    // A cursor regress abandons the live socket for a fresh one. The OLD socket's
-    // close event can land after that; acting on it would drop the live one.
+    // A frame that cannot be read makes the client abandon a socket that is still
+    // open. The OLD socket's close event can land after the fresh one is attached;
+    // acting on it would drop the live one.
     const fakes: Array<Fake> = []
     const attempts: Array<number> = []
     const t = new WebSocketTransport({
@@ -315,17 +313,16 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
-    fakes[0]!.emit("message", { data: createFrameCodec().encode({ t: "snap-end", sub: "s1", seq: "5" }) })
-    t.seedCursor("3")
+    fakes[0]!.emit("message", { data: new Uint8Array([0xc1]).buffer })
     await t.connect()
     expect(fakes.length).toBe(2)
 
     fakes[0]!.emit("close", { code: 1005 }) // the old socket's close finally lands
     await t.connect() // a no-op: the live socket is still attached
     expect(fakes.length).toBe(2)
-    expect(attempts).toEqual([])
+    expect(attempts).toEqual([1])
     t.close()
   })
 
@@ -354,7 +351,7 @@ describe("reconnect attempt counter (drives the backoff)", () => {
         })
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     fakes[0]!.emit("close", { code: 1006 }) // transient: retry armed for +10ms

@@ -4,27 +4,22 @@ import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
-import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import type { ClientFrame, ServerFrame, Token } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
 
-// WHY: after a reconnect, every bootstrapped sub resumes from the ONE shared
-// cursor, and the DO answers each with its own catch-up ending in a sub-scoped
-// `uptodate` at the CURRENT seq (which covers every table). Any cursor advance
-// in the middle of that resubscribe round claims positions that the subs still
-// waiting for their catch-up never applied. If the socket drops right there,
-// the next round resumes those subs past their offline changes, and the loss is
-// permanent and silent (bugbash F1; ADR-0002's single cursor, ADR-0016's
-// resubscribe, ADR-0023 D7 covers only subs that never bootstrapped).
+// WHY (docs/contract.md line 4): a subscription resumes from its own place in the
+// log, and only its own answer moves that place. After a reconnect the DO answers
+// each subscription with its own catch-up. If the socket drops in the middle of
+// that round, the ones that were not answered yet must resume from where they
+// were, whatever the others got. One shared position used to skip them past their
+// offline changes, silently and for good (bugbash F1).
 //
-// The suite is the target for the fix, not a design for it: one transport
-// carries four subs (eager `messages`, eager `files`, and two on-demand watches
-// on `messages` with disjoint predicates). While the socket is down the DO
-// applies a change set that only some subs see. The reconnect round is then cut
-// at one boundary (before any frame, mid a sub's catch-up, after a sub's
-// terminal, after a live broadcast boundary), and after one clean reconnect
-// every collection must equal the DO's rows. Scenarios the single cursor gets
-// wrong today are `it.fails` (bugbash F1). A correct fix turns them all green;
-// then drop the `isRed` switch and run every scenario as a plain `it`.
+// One transport carries four subs (eager `messages`, eager `files`, and two
+// on-demand watches on `messages` with disjoint predicates). While the socket is
+// down the DO applies a change set that only some subs see. The reconnect round is
+// then cut at one boundary (before any frame, mid a sub's catch-up, after a sub's
+// terminal, after a live broadcast boundary), and after one clean reconnect every
+// collection must equal the DO's rows.
 
 const codec = createFrameCodec()
 const room = (): string => `crr-${crypto.randomUUID()}`
@@ -49,7 +44,7 @@ async function serverExec(r: string, statements: Array<string>): Promise<void> {
 /** What one opened socket did: the subs it sent (in order, which is the order
  *  the DO serves their catch-ups) and the frames it delivered. */
 interface Sock {
-  subs: Array<{ subId: string; collection: string }>
+  subs: Array<{ subId: string; collection: string; token?: Token | null }>
   frames: Array<ServerFrame>
   dropped: boolean
 }
@@ -92,7 +87,7 @@ function wrap(ws: WebSocket, s: Sock, cut: Cut | undefined): WebSocketLike {
       if (s.dropped || muted) return
       const f = codec.decode(d as ArrayBuffer) as ClientFrame
       if (f.t === "sub") {
-        s.subs.push({ subId: f.subId, collection: f.collection })
+        s.subs.push({ subId: f.subId, collection: f.collection, token: f.token })
         if (cut?.muteSubsFrom !== undefined && s.subs.length > cut.muteSubsFrom) {
           muted = true
           return
@@ -125,8 +120,6 @@ const SEED = [
 
 interface ChangeSet {
   sql: Array<string>
-  /** ROUND indexes whose rows the change set changes (the subs that must see it). */
-  affects: Array<number>
 }
 const CHANGE_SETS: Record<string, ChangeSet> = {
   // Every sub sees something: insert, update, delete, and moves in and out of
@@ -143,7 +136,6 @@ const CHANGE_SETS: Record<string, ChangeSet> = {
       "UPDATE files SET name='one!' WHERE id='f1'",
       "DELETE FROM files WHERE id='f2'",
     ],
-    affects: [0, 1, 2, 3],
   },
   // Only the second sub sees anything; the others' catch-ups are empty.
   "files only": {
@@ -152,7 +144,6 @@ const CHANGE_SETS: Record<string, ChangeSet> = {
       "UPDATE files SET name='one!' WHERE id='f1'",
       "DELETE FROM files WHERE id='f2'",
     ],
-    affects: [1],
   },
   // Only moves between the on-demand subsets (plus the eager mirror of them).
   "on-demand moves": {
@@ -161,7 +152,6 @@ const CHANGE_SETS: Record<string, ChangeSet> = {
       "UPDATE messages SET body='b6' WHERE id='m6'", // out of c*
       "UPDATE messages SET body='a3' WHERE id='m3'", // into a*
     ],
-    affects: [0, 2, 3],
   },
 }
 /** A live write that lands mid-round (only the first sub is registered by then). */
@@ -197,22 +187,6 @@ function cutFor(b: Boundary): Cut | undefined {
   }
 }
 
-/** Does the single cursor lose changes here today? A cut loses a sub's
- *  catch-up only once something earlier in the round advanced the cursor. */
-function isRed(b: Boundary, set: ChangeSet): boolean {
-  switch (b.kind) {
-    case "none":
-    case "before-any":
-      return false
-    case "mid":
-      return b.i > 0 && set.affects.some((j) => j >= b.i)
-    case "after":
-      return set.affects.some((j) => j > b.i)
-    case "broadcast":
-      return true // the live write (a8) is itself a change the unfinished a* watch misses
-  }
-}
-
 function label(b: Boundary): string {
   switch (b.kind) {
     case "none":
@@ -233,13 +207,7 @@ function label(b: Boundary): string {
 type Row = { id: string; v: string }
 const sorted = (rows: Array<Row>): Array<Row> => [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 
-/** Red scenarios that got as far as their convergence check. A red scenario
- *  that fails EARLIER (a broken harness, a boundary that never fired) would
- *  otherwise be indistinguishable from the bug under `it.fails`. */
-const reached = new Set<string>()
-const redNames: Array<string> = []
-
-async function scenario(name: string, setName: string, b: Boundary): Promise<void> {
+async function scenario(setName: string, b: Boundary): Promise<void> {
   const set = CHANGE_SETS[setName]!
   const r = room()
   const sockets: Array<Sock> = []
@@ -329,8 +297,7 @@ async function scenario(name: string, setName: string, b: Boundary): Promise<voi
     } else {
       await waitFor(() => round.dropped)
     }
-    // The cut landed where the scenario says, judged by what was delivered —
-    // not by the cursor, which a fix may well hold back.
+    // The cut landed where the scenario says, judged by what was delivered.
     const last = round.frames.at(-1) as { t: string; sub?: string } | undefined
     const ownDelivered = (i: number): boolean => round.frames.some((f) => own(f, round.subs[i]?.subId))
     switch (b.kind) {
@@ -358,26 +325,27 @@ async function scenario(name: string, setName: string, b: Boundary): Promise<voi
     expect(final.dropped).toBe(false)
     expect(sockets.length).toBe(b.kind === "none" ? 2 : 3)
 
-    const got = client()
-    const want = await server()
-    reached.add(name)
-    expect(got).toEqual(want)
+    expect(client()).toEqual(await server())
 
-    // Holding the cursor back forever would also converge (every round replays
-    // from the start): the round must release it, and live delivery resume.
+    // Replaying from the start every time would also converge. What a sub got counts:
+    // the next reconnect resumes each one from the head, and live delivery goes on.
     const seqNow = await runInDurableObject(stubFor(r), (_i, s) =>
       String(Array.from(s.storage.sql.exec<{ m: number }>("SELECT max(seq) AS m FROM _sync_changes"))[0]!.m),
     )
-    expect(t.appliedCursor).toBe(seqNow)
+    const before = sockets.length
+    await runInDurableObject(stubFor(r), (_i, s) => {
+      for (const w of s.getWebSockets()) w.close(1000, "drop")
+    })
+    await waitFor(() => sockets[before]?.subs.length === 4)
+    expect(sockets[before]!.subs.map((s) => s.token?.seq)).toEqual([seqNow, seqNow, seqNow, seqNow])
     await serverExec(r, ["INSERT INTO files(id,name) VALUES('f9','live')"])
     await waitFor(() => ef.has("f9"))
-    await waitFor(() => BigInt(t.appliedCursor) > BigInt(seqNow))
   } finally {
     t.close()
   }
 }
 
-describe("single cursor across a resubscribe round cut by a drop (bugbash F1)", () => {
+describe("each subscription resumes from its own place when a resubscribe round is cut by a drop", () => {
   for (const [setName, set] of Object.entries(CHANGE_SETS)) {
     const boundaries: Array<Boundary> = [
       { kind: "none" },
@@ -392,21 +360,8 @@ describe("single cursor across a resubscribe round cut by a drop (bugbash F1)", 
     ]
     describe(`offline change set: ${setName}`, () => {
       for (const b of boundaries) {
-        const name = `${setName}: ${label(b)}`
-        if (isRed(b, set)) {
-          redNames.push(name)
-          // bugbash F1: a cursor advance mid-round skips the unfinished subs' catch-up.
-          it.fails(`${label(b)}: every collection converges to the DO`, () => scenario(name, setName, b))
-        } else {
-          it(`${label(b)}: every collection converges to the DO`, () => scenario(name, setName, b))
-        }
+        it(`${label(b)}: every collection converges to the DO`, () => scenario(setName, b))
       }
     })
   }
-
-  it("harness: every red scenario ran to its convergence check", () => {
-    // A red scenario that threw before its convergence check passed `it.fails`
-    // for the wrong reason; this is what catches it.
-    expect(redNames.filter((n) => !reached.has(n))).toEqual([])
-  })
 })

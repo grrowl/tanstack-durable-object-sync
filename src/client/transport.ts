@@ -1,12 +1,10 @@
 // WebSocketTransport — browser client, one per Durable Object.
 //
-// The single-cursor half of the inversion (ADR-0002 C1). It tracks exactly one
-// position, `appliedSeq`, advanced only at commit boundaries (snap-end /
-// uptodate / committed) — never on individual snap/d frames — so the cursor is
-// always a contiguous applied prefix. There is no second ("acked") cursor.
-//
-// Confirmation rides the same stream: `sendMut`/`sendCall` resolve when the
-// server's `committed` for that txId arrives, after the write's own deltas.
+// Each subscription keeps its own place in the object's log, its token (see
+// `Token`). A token moves only when this subscription's own answer, or a broadcast
+// while it is live on this socket, is complete and its handler has applied it. So
+// what another subscription, a page or a write receipt got never counts for it,
+// and a reconnect resumes each one from what it really holds.
 //
 // The connection contract (docs/contract.md, "Connection"): every socket begins
 // with a hello. Whatever is pending (a subscription, a write, a fetch) waits in
@@ -20,11 +18,10 @@
 import { createFrameCodec } from "../wire/frame-codec.ts"
 import {
   type ClientFrame,
-  POSITION,
   PROTOCOL_VERSION,
   type ReadErrorCode,
-  type RowOp,
   type ServerFrame,
+  type Token,
 } from "../wire/frames.ts"
 
 /** Minimal structural socket — satisfied by both browser WebSocket and a
@@ -36,21 +33,19 @@ export interface WebSocketLike {
   removeEventListener(type: string, listener: (ev: { data?: unknown }) => void): void
 }
 
-/** A collection adapter's view of one subscription's inbound frames. */
+/** One changed row, whole. A `delete` means it is gone, or no longer matches. */
+export type RowChange = Pick<Extract<ServerFrame, { t: "d" }>, "op" | "key" | "cols">
+
+/** What a subscription delivers. Each call is complete: a snapshot or a group of
+ *  changes that a drop cut short is never delivered. A handler that throws ends its
+ *  subscription with that error. */
 export interface SubHandler {
-  onSnap(key: unknown, row: unknown): void
-  onSnapEnd(): void
-  onDelta(op: RowOp, key: unknown, cols: Record<string, unknown> | undefined): void
-  /** `ownTerminal` is true only for a sub-scoped boundary addressed to THIS
-   *  subscription (a catch-up's terminal, ADR-0011 D3) — a transient
-   *  subscription may tear itself down on it, but never on a broadcast
-   *  boundary, which can precede its own catch-up frames. */
-  onUptodate(ownTerminal?: boolean): void
-  onReset(): void
-  /** The transport re-sent this subscription from scratch after a drop: it had
-   *  not reached its first terminal, so it resubscribes without `since` and the
-   *  snapshot that follows replaces whatever part of the first one arrived. */
-  onRestart?(): void
+  /** Every row the subscription matches, in place of what it held. */
+  onSnapshot(rows: Array<unknown>): void
+  /** The rows that changed since. */
+  onChanges(changes: Array<RowChange>): void
+  /** The server cannot prove what this subscription holds; a snapshot follows. */
+  onReset?(): void
   /** The subscription has ended: the server refused it, it had no answer in
    *  time, or the transport ended. It is no longer registered. Called at most
    *  once, and never from inside `subscribe()`. */
@@ -75,7 +70,6 @@ export interface Transport<Api = unknown> {
     where?: unknown,
     orderBy?: unknown,
     limit?: number,
-    since?: string,
   ): void
   unsubscribe(subId: string): void
   sendMut(frame: Extract<ClientFrame, { t: "mut" }>): Promise<{ result?: unknown }>
@@ -83,15 +77,6 @@ export interface Transport<Api = unknown> {
    *  request that first waited for something else has one limit in all. */
   fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt?: number): Promise<Array<unknown>>
   close(): void
-  readonly appliedCursor: string
-  /** True once this transport has established a stream position of its own —
-   *  even position 0 (an SSR read against a DO with no history is a REAL
-   *  claim: "no resume point", the honest-truncate route). False means no
-   *  claim at all (a fresh browser transport) — exportSyncMeta then exports
-   *  nothing rather than a spurious "0" that would win a MIN-merge against
-   *  every real dehydrated cursor (ADR-0011 D3, merged-upstream semantics). */
-  readonly hasPosition: boolean
-  seedCursor(cursor: string): void
 }
 
 /** Cloudflare's inbound WebSocket edge cap, ~1 MiB (ADR-0018). An
@@ -104,11 +89,6 @@ const MAX_FRAME_BYTES = 1_048_576
 
 const tooLarge = (bytes: number): string =>
   `frame too large (${bytes} bytes > the ${MAX_FRAME_BYTES}-byte inbound WebSocket edge cap)`
-
-/** The largest position the server accepts as a `since`: 19 digits, the length
- *  of SQLite's largest INTEGER. The server drops a `since` past it with no
- *  reply (ADR-0012 amendment 2026-11-17), so a cursor past it is refused here. */
-export const MAX_CURSOR = 9_999_999_999_999_999_999n
 
 export class MutationRejectedError extends Error {
   constructor(
@@ -215,25 +195,18 @@ export interface TransportOptions {
   onClosed?: (code: number | undefined, reason: string | undefined) => void
 }
 
-interface SeqWaiter {
-  target: bigint
-  resolve: () => void
-  reject: (e: Error) => void
-  timer: ReturnType<typeof setTimeout>
-}
-
 interface Subscription {
   handler: SubHandler
   frame: Extract<ClientFrame, { t: "sub" }>
-  /** Sent on some socket, so rows may have arrived. */
-  sent: boolean
-  /** The sub reached its first terminal (`snap-end`, or its own catch-up
-   *  `uptodate`). Only such a sub may resume from the shared cursor: the cursor
-   *  says nothing about rows a sub never received — other subs may have advanced
-   *  it. Until then a sub given an explicit `since` (SSR hydration) resumes from
-   *  THAT, and any other restarts from a snapshot. */
-  bootstrapped: boolean
-  /** Runs while this sub waits for a terminal: a first read from its
+  /** Its place in the log. Null until one whole snapshot is applied, and again
+   *  from a reset until its replacement is. */
+  token: Token | null
+  /** It has its own answer on the current socket, so broadcasts count for it. */
+  live: boolean
+  /** What has arrived of the answer in progress. */
+  rows: Array<unknown>
+  changes: Array<RowChange>
+  /** Runs while this sub waits for its answer: a first read from its
    *  registration, a live one from the first socket that opened after a drop.
    *  Later sockets do not restart it. */
   timer: ReturnType<typeof setTimeout> | null
@@ -262,6 +235,13 @@ function take<T extends { timer: ReturnType<typeof setTimeout> | null }>(map: Ma
   if (entry?.timer) clearTimeout(entry.timer)
   map.delete(id)
   return entry
+}
+
+/** As long as a token gets: a UUID and 19 digits. */
+const LONGEST_TOKEN: Token = { logId: "0".repeat(36), seq: "9".repeat(19) }
+
+function asError(e: unknown): Error {
+  return e instanceof Error ? e : new Error(String(e))
 }
 
 function closeQuietly(ws: WebSocketLike | null): void {
@@ -323,8 +303,6 @@ export class WebSocketTransport<Api = unknown> {
   private readonly writes = new Map<string, Write>()
   private readonly pages = new Map<string, Page>()
 
-  private appliedSeq = 0n
-  private readonly seqWaiters: Array<SeqWaiter> = []
   private readonly reconnectDelay: ReconnectDelayFn
   private readonly onClosed?: (code: number | undefined, reason: string | undefined) => void
   /** Consecutive reconnect attempts since the last connection that stayed
@@ -358,54 +336,6 @@ export class WebSocketTransport<Api = unknown> {
           ws.addEventListener("open", () => resolve(ws))
           ws.addEventListener("error", () => reject(new Error("websocket error")))
         }))
-  }
-
-  /** Highest committed position the client has applied (stringified bigint). */
-  get appliedCursor(): string {
-    return String(this.appliedSeq)
-  }
-
-  /** A live transport's position exists once anything has advanced (or seeded)
-   *  the cursor — it can never claim position 0 (seedCursor("0") is a no-op),
-   *  so 0 here honestly means "no claim yet". */
-  get hasPosition(): boolean {
-    return this.appliedSeq !== 0n
-  }
-
-  /**
-   * Claim a cursor position on behalf of externally-applied state — SSR
-   * hydration (ADR-0011 D3). The hydrated rows ARE the stream's prefix up to
-   * the dehydrated cursor, so claiming it keeps a bootstrap-window reconnect
-   * from re-snapshotting over them (a fresh snapshot carries no tombstones, so
-   * a row deleted server-side meanwhile would never be removed).
-   *
-   * The claim only ever SHRINKS relative to live progress: claiming a shorter
-   * applied prefix is always safe; claiming a longer one without data never
-   * is. A seed below the current position (a late streamed chunk — upstream
-   * has already applied its possibly-stale rows; there is no veto) regresses
-   * the cursor and resubscribes, so the catch-up replay re-freshens exactly
-   * the clobbered window. Replay is idempotent: latest-op-per-key, applied as
-   * upserts/deletes.
-   */
-  seedCursor(cursor: string): void {
-    const c = BigInt(cursor) // malformed cursor throws — fail loud, never guess
-    if (c > MAX_CURSOR) throw new Error(`cursor past the largest position: ${cursor}`)
-    if (c <= 0n) return // "0" honestly means: no resume point to claim
-    if (c >= this.appliedSeq && this.appliedSeq !== 0n) return // never grow the claim
-    const wasLive = this.appliedSeq !== 0n && this.ws !== null
-    this.appliedSeq = c
-    if (wasLive && this.subs.size > 0) {
-      // A live regress cannot replay on the SAME socket: boundary frames the
-      // server already sent (full duplex) would dispatch after the regress
-      // and re-advance the cursor past the repair window — then a drop
-      // resumes beyond it and the late chunk's clobbered rows stay stale
-      // forever. Force a reconnect instead: the old socket stops speaking for
-      // the stream (message dispatch is identity-guarded), and the FRESH
-      // socket resubscribes from the seed — clean ordering, replay guaranteed.
-      // Voluntary, not a failure: no backoff, and the policy has no say.
-      this.detach(new Error("reconnecting to replay a late hydration chunk"))
-      void this.dial()
-    }
   }
 
   /** Resolves once a socket is open and both sides have said hello. Dials now,
@@ -504,36 +434,31 @@ export class WebSocketTransport<Api = unknown> {
     this.wsOpenedAt = Date.now()
     this.lastFailure = undefined
     this.clearRetryTimer()
-    // A sub added by a handler from here on is sent by `subscribe`, so iterate copies.
-    for (const [subId, sub] of [...this.subs]) {
-      if (sub.sent && !sub.bootstrapped && sub.frame.since === undefined) guarded(() => sub.handler.onRestart?.())
-      if (this.ws !== ws) return
-      if (this.subs.get(subId) !== sub) continue
-      this.sendSub(sub)
-    }
+    for (const sub of this.subs.values()) if (this.ws === ws) this.sendSub(sub)
     for (const [txId, w] of [...this.writes]) if (this.ws === ws) this.sendWrite(txId, w)
     for (const page of this.pages.values()) if (this.ws === ws) this.send(page.frame)
   }
 
-  /** The current socket is gone, unexpectedly. */
+  /** The current socket is gone, unexpectedly. Subscriptions and sent writes stay,
+   *  for the next one. A page does not: it was read at a position the next socket's
+   *  catch-up may pass, so its reader asks again. */
   private lost(cause: unknown): void {
     if (!this.ws) return
-    this.detach(cause)
-    this.retry(cause)
-  }
-
-  /** Let go of the current socket. Subscriptions and sent writes stay, for the
-   *  next one. A page does not: it was read at a position the next socket's
-   *  catch-up may pass, so its reader asks again. */
-  private detach(cause: unknown): void {
     const ws = this.ws
     this.ws = null
     closeQuietly(ws)
-    const silent = [...this.subs.values()].some((sub) => sub.bootstrapped && sub.timer !== null)
+    let silent = false
+    for (const sub of this.subs.values()) {
+      if (sub.token && sub.timer !== null) silent = true
+      sub.live = false
+      sub.rows = []
+      sub.changes = []
+    }
     if (!silent && Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
     for (const id of this.pages.keys()) {
       take(this.pages, id)!.reject(new Error(`connection lost before the page arrived: ${id}`, { cause }))
     }
+    this.retry(cause)
   }
 
   /** Dial again after the policy's delay, or end. */
@@ -577,10 +502,6 @@ export class WebSocketTransport<Api = unknown> {
     const ws = this.ws
     this.ws = null
     closeQuietly(ws)
-    for (const w of this.seqWaiters.splice(0)) {
-      clearTimeout(w.timer)
-      w.reject(error)
-    }
     for (const [txId, w] of this.writes) {
       take(this.writes, txId)
       w.reject(w.logId === null ? error : new ConnectionLostError(undefined, txId, { cause: error }))
@@ -603,15 +524,14 @@ export class WebSocketTransport<Api = unknown> {
     where?: unknown,
     orderBy?: unknown,
     limit?: number,
-    /** Resume point for the FIRST sub — SSR hydration's dehydrated cursor
-     *  (ADR-0011 D3). One-shot: reconnects resume from `appliedCursor`. */
-    since?: string,
   ): void {
     const sub: Subscription = {
       handler,
-      frame: { t: "sub", subId, collection, where, orderBy, limit, since },
-      sent: false,
-      bootstrapped: false,
+      frame: { t: "sub", subId, collection, where, orderBy, limit },
+      token: null,
+      live: false,
+      rows: [],
+      changes: [],
       timer: null,
     }
     take(this.subs, subId)
@@ -624,8 +544,7 @@ export class WebSocketTransport<Api = unknown> {
   }
 
   unsubscribe(subId: string): void {
-    const sub = take(this.subs, subId)
-    if (sub?.sent && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
+    if (take(this.subs, subId) && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
   }
 
   /** Give `sub` its time limit, unless it is running already. */
@@ -633,7 +552,7 @@ export class WebSocketTransport<Api = unknown> {
     sub.timer ??= setTimeout(() => {
       const error = this.timeLimit(`subscription '${subId}'`)
       // The peer left a catch-up unanswered: whoever reads next needs another socket.
-      if (sub.bootstrapped) this.lost(error)
+      if (sub.token) this.lost(error)
       this.failSub(subId, sub, error)
     }, this.timeoutMs)
   }
@@ -646,18 +565,13 @@ export class WebSocketTransport<Api = unknown> {
   }
 
   /** Why a `sub` could never be answered, if so: it does not encode, or it is
-   *  over the inbound cap with the longest `since` it may be resent with. */
+   *  over the inbound cap with the longest token it may be resent with. */
   private unsendable(frame: Extract<ClientFrame, { t: "sub" }>): Error | null {
-    if (frame.since !== undefined && !POSITION.test(frame.since)) {
-      return new Error(
-        `since must be a position in plain decimal form (digits only, no sign or leading zero, at most 19 digits): ${JSON.stringify(frame.since)}`,
-      )
-    }
     try {
-      const bytes = this.codec.encode({ ...frame, since: String(MAX_CURSOR) }).byteLength
+      const bytes = this.codec.encode({ ...frame, token: LONGEST_TOKEN }).byteLength
       return bytes > MAX_FRAME_BYTES ? new Error(tooLarge(bytes)) : null
     } catch (e) {
-      return e instanceof Error ? e : new Error(String(e))
+      return asError(e)
     }
   }
 
@@ -713,20 +627,6 @@ export class WebSocketTransport<Api = unknown> {
     })
   }
 
-  /** Resolves once `appliedSeq >= target`. */
-  awaitSeq(target: string): Promise<void> {
-    const t = BigInt(target)
-    if (this.appliedSeq >= t) return Promise.resolve()
-    return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const i = this.seqWaiters.findIndex((w) => w.resolve === resolve)
-        if (i >= 0) this.seqWaiters.splice(i, 1)
-        reject(new Error(`awaitSeq timeout: target=${target}`))
-      }, this.timeoutMs)
-      this.seqWaiters.push({ target: t, resolve, reject, timer })
-    })
-  }
-
   private async sendAwaitingReceipt(frame: ClientFrame, txId: string): Promise<{ result?: unknown }> {
     if (this.ended) throw this.ended
     // Pre-send size guard (ADR-0018): Cloudflare's edge caps inbound WS messages
@@ -766,15 +666,8 @@ export class WebSocketTransport<Api = unknown> {
     this.send(w.frame)
   }
 
-  /** A sub with its first terminal carries `since` (catch-up from the cursor).
-   *  One without must not: see `Subscription.bootstrapped`. An explicit catch-up
-   *  resumes from its own `since`; a late hydration chunk may have REGRESSED the
-   *  cursor below it (seedCursor), and then the lower one is the resume point. */
   private sendSub(sub: Subscription): void {
-    const own = sub.frame.since
-    const fromCursor = sub.bootstrapped || (own !== undefined && this.appliedSeq > 0n && this.appliedSeq < BigInt(own))
-    sub.sent = true
-    this.send(this.codec.encode({ ...sub.frame, since: fromCursor ? this.appliedCursor : own }))
+    this.send(this.codec.encode({ ...sub.frame, token: sub.token ?? undefined }))
   }
 
   /** A socket that cannot take a frame is lost. */
@@ -804,25 +697,29 @@ export class WebSocketTransport<Api = unknown> {
     }
     switch (frame.t) {
       case "snap":
-        this.subs.get(frame.sub)?.handler.onSnap(frame.key, frame.row)
+        this.subs.get(frame.sub)?.rows.push(frame.row)
         return
-      case "snap-end":
-        this.answered(frame.sub)?.handler.onSnapEnd()
-        this.advance(frame.seq)
-        return
+      case "snap-end": {
+        const sub = this.answered(frame.sub)
+        if (!sub) return
+        const { rows } = sub
+        sub.rows = []
+        return this.apply(frame.sub, sub, frame.seq, () => sub.handler.onSnapshot(rows))
+      }
       case "d":
-        this.subs.get(frame.sub)?.handler.onDelta(frame.op, frame.key, frame.cols)
+        this.subs.get(frame.sub)?.changes.push(frame)
         return
       case "uptodate":
-        // A sub-scoped terminal (a catch-up's) goes to its handler alone; a
-        // broadcast boundary (coalescer tick / barrier flush) goes to all.
-        if (frame.sub) this.answered(frame.sub)?.handler.onUptodate(true)
-        else for (const { handler } of this.subs.values()) handler.onUptodate(false)
-        this.advance(frame.seq)
+        if (frame.sub) this.answered(frame.sub)
+        for (const [subId, sub] of this.subs) {
+          if (!sub.live || (frame.sub && frame.sub !== subId)) continue
+          const { changes } = sub
+          sub.changes = []
+          this.apply(subId, sub, frame.seq, () => changes.length > 0 && sub.handler.onChanges(changes))
+        }
         return
       case "committed":
         take(this.writes, frame.txId)?.resolve({ result: frame.result })
-        this.advance(frame.seq)
         return
       case "rejected": {
         const { message, code } = frame.error
@@ -841,38 +738,34 @@ export class WebSocketTransport<Api = unknown> {
         else if (sub) this.failSub(frame.id, sub, error)
         return
       }
-      case "reset":
-        if (frame.sub) this.subs.get(frame.sub)?.handler.onReset()
-        else for (const { handler } of this.subs.values()) handler.onReset()
+      case "reset": {
+        const sub = this.subs.get(frame.sub)
+        if (!sub) return
+        sub.token = null
+        sub.handler.onReset?.()
         return
+      }
     }
   }
 
-  /** `subId` reached a terminal of its own: its wait is over. */
+  /** `subId` has its own whole answer: its wait is over, and it is live. */
   private answered(subId: string): Subscription | undefined {
     const sub = this.subs.get(subId)
     if (sub) {
       if (sub.timer) clearTimeout(sub.timer)
       sub.timer = null
-      sub.bootstrapped = true
+      sub.live = true
     }
     return sub
   }
 
-  private advance(seq: string): void {
-    const s = BigInt(seq)
-    if (s > this.appliedSeq) this.appliedSeq = s
-    if (this.seqWaiters.length === 0) return
-    const remaining: Array<SeqWaiter> = []
-    for (const w of this.seqWaiters) {
-      if (this.appliedSeq >= w.target) {
-        clearTimeout(w.timer)
-        w.resolve()
-      } else {
-        remaining.push(w)
-      }
+  /** Deliver what is complete up to `seq`. Only then does the token say so. */
+  private apply(subId: string, sub: Subscription, seq: string, deliver: () => void): void {
+    try {
+      deliver()
+    } catch (e) {
+      return this.failSub(subId, sub, asError(e))
     }
-    this.seqWaiters.length = 0
-    this.seqWaiters.push(...remaining)
+    sub.token = { logId: this.logId, seq }
   }
 }

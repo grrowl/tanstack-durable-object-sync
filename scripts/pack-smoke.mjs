@@ -166,10 +166,10 @@ async function bootWorker(dir) {
     const [messages] = state.collections
     const rows = messages.rows.map((r) => [r.key, r.value?.content])
     if (JSON.stringify(rows) !== '[["m1","hello"]]') throw new Error(`dehydrated rows ${JSON.stringify(messages.rows)}; wanted the seeded m1`)
-    if (!(Number(messages.syncMeta?.cursor) > 0)) throw new Error(`dehydrated cursor ${JSON.stringify(messages.syncMeta)}; wanted > 0`)
+    if (messages.syncMeta?.complete !== true) throw new Error(`dehydrated meta ${JSON.stringify(messages.syncMeta)}; wanted a complete collection`)
     if (mixedRows !== 0) throw new Error(`mixin DO snapshot had ${mixedRows} rows; wanted 0`)
     if (mixinEntriesAgree !== true) throw new Error("`.` and `./server/mixin` exported different Syncable instances")
-    console.log(`  SSR dehydrated 1 row at cursor ${messages.syncMeta.cursor}`)
+    console.log("  SSR dehydrated 1 row")
   } finally {
     await mf.dispose()
   }

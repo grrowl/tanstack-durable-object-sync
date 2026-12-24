@@ -57,7 +57,6 @@ function startFiltered(transport: WebSocketTransport<TestApi>, where: unknown): 
     write: (m: unknown) => calls.push(["write", m]),
     commit: () => calls.push(["commit"]),
     markReady: () => calls.push(["markReady"]),
-    truncate: () => calls.push(["truncate"]),
   })
   return { calls, adapter }
 }

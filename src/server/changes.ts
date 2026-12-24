@@ -247,23 +247,11 @@ function hasTextAffinity(declaredType: string): boolean {
   return t.includes("CHAR") || t.includes("CLOB") || t.includes("TEXT")
 }
 
-/** Highest `seq` in the log — the current cursor / write-confirmation receipt. */
+/** The head of the log: the highest `seq` it ever gave out. SQLite keeps it apart
+ *  from the rows (AUTOINCREMENT), so it stays when retention empties the log. */
 export function currentSeq(sql: SqlStorage): number {
-  const rows = Array.from(
-    sql.exec<{ s: number | null }>("SELECT MAX(seq) AS s FROM _sync_changes"),
-  )
-  return Number(rows[0]?.s ?? 0)
-}
-
-/**
- * Durable high-water mark — the latest position the stream has reached, robust
- * to retention pruning the changelog empty (`currentSeq` alone reads 0 then,
- * which would hand SSR a bogus "no history" cursor for live rows; ADR-0011 D1).
- * The drain cursor lives in `_sync_meta` and survives pruning; an undrained
- * tail is covered by the MAX over the log itself.
- */
-export function highWaterSeq(sql: SqlStorage): number {
-  return Math.max(currentSeq(sql), getDrainCursor(sql))
+  const rows = Array.from(sql.exec<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = '_sync_changes'"))
+  return Number(rows[0]?.seq ?? 0)
 }
 
 /** Lowest `seq` still in the log — the retention floor for reconnect catch-up. */

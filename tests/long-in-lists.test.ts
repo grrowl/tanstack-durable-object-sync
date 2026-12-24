@@ -7,7 +7,7 @@ import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import { whereJustUnderStoredCap } from "./row-over-cap.ts"
 import type { TestApi } from "./test-worker.ts"
-import { sayHello } from "./hello.ts"
+import { sayHello, tokenAt } from "./hello.ts"
 
 // WHY: Durable Object SQLite allows at most 100 bound parameters in one
 // statement. The `where` compiler used to bind one per `in` value, so a list of
@@ -126,12 +126,12 @@ describe("an `in` list longer than the bind limit (sub)", () => {
     send(ws, { t: "sub", subId: "s0", collection: "messages" })
     const first = await collectUntil(ws, (f) => f.t === "snap-end")
     const since = (first.at(-1) as Extract<ServerFrame, { t: "snap-end" }>).seq
-    // The change log no longer reaches back to `since`: the server must answer
+    // The change log no longer reaches back to the token: the server must answer
     // with reset + a full snapshot of the predicate.
     await runInDurableObject(stubFor(r), (_i, s) => {
       s.storage.sql.exec("DELETE FROM _sync_changes")
     })
-    send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(101), since })
+    send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(101), token: tokenAt(ws, String(BigInt(since) - 1n)) })
     const frames = await collectUntil(ws, (f) => f.t === "snap-end" && f.sub === "s1")
     expect(frames[0]).toMatchObject({ t: "reset", sub: "s1" })
     expect(snapKeys(frames, "s1")).toEqual(["m0", "m1", "m100"])
@@ -153,7 +153,7 @@ describe("an `in` list longer than the bind limit (sub)", () => {
       ops: SEEDED.map((id) => ({ type: "insert" as const, key: id, cols: { id, body: `body-${id}` } })),
     })
     await collectUntil(ws, (f) => f.t === "committed")
-    send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(101), since })
+    send(ws, { t: "sub", subId: "s1", collection: "messages", where: inIds(101), token: tokenAt(ws, since) })
     const frames = await collectUntil(ws, (f) => f.t === "uptodate" && f.sub === "s1")
     const live = frames.flatMap((f) => (f.t === "d" && f.sub === "s1" && f.op !== "delete" ? [f.key as string] : []))
     const out = frames.flatMap((f) => (f.t === "d" && f.sub === "s1" && f.op === "delete" ? [f.key as string] : []))

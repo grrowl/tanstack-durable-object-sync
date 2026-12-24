@@ -49,12 +49,10 @@ function startSync(transport: WebSocketTransport<TestApi>): { calls: Array<Call>
   // sync lives on opts.sync.sync; invoke with spy controls (cast: type-only dep).
   const syncConfig = (opts as unknown as { sync: { sync: (p: unknown) => void } }).sync
   syncConfig.sync({
-    collection: { get: () => undefined, _state: { syncedData: new Map() } }, // adapter consults synced rows
     begin: () => calls.push(["begin"]),
     write: (m: unknown) => calls.push(["write", m]),
     commit: () => calls.push(["commit"]),
     markReady: () => calls.push(["markReady"]),
-    truncate: () => calls.push(["truncate"]),
   })
   return { calls }
 }
@@ -80,11 +78,11 @@ describe("doCollectionOptions (M3 adapter)", () => {
     t.close()
   })
 
-  it("readies an empty collection without any write", async () => {
+  it("readies an empty collection with one empty snapshot", async () => {
     const t = await connect("dc-empty")
     const { calls } = startSync(t)
     await waitFor(() => calls.some((c) => c[0] === "markReady"))
-    expect(calls.map((c) => c[0])).toEqual(["markReady"])
+    expect(calls.map((c) => c[0])).toEqual(["begin", "commit", "markReady"])
     t.close()
   })
 
@@ -94,12 +92,10 @@ describe("doCollectionOptions (M3 adapter)", () => {
     const adapter = doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id })
     const calls: Array<Call> = []
     ;(adapter as unknown as { sync: { sync: (p: unknown) => void } }).sync.sync({
-      collection: { get: () => undefined, _state: { syncedData: new Map() } },
       begin: () => calls.push(["begin"]),
       write: (m: unknown) => calls.push(["write", m]),
       commit: () => calls.push(["commit"]),
       markReady: () => calls.push(["markReady"]),
-      truncate: () => calls.push(["truncate"]),
     })
     await waitFor(() => calls.some((c) => c[0] === "markReady"))
     calls.length = 0
@@ -112,7 +108,7 @@ describe("doCollectionOptions (M3 adapter)", () => {
     })
 
     // onInsert resolved on `committed`; by C1 the delta is already applied:
-    expect(calls).toContainEqual(["write", { type: "insert", value: { id: "a", body: "hi" } }])
+    expect(calls).toContainEqual(["write", { type: "update", value: { id: "a", body: "hi" } }])
     expect(calls.some((c) => c[0] === "commit")).toBe(true)
     t.close()
   })

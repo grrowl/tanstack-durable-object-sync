@@ -196,11 +196,8 @@ describe("auth path: upgrade statuses and application close codes", () => {
       },
     })
     const handler: SubHandler = {
-      onSnap: () => {},
-      onSnapEnd: () => {},
-      onDelta: () => {},
-      onUptodate: () => {},
-      onReset: () => {},
+      onSnapshot: () => {},
+      onChanges: () => {},
       onError: () => {},
     }
     t.subscribe("s1", "messages", handler)

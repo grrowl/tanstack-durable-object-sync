@@ -1,20 +1,26 @@
-// Wire protocol frames (ADR-0001 §single-ordered-stream, ADR-0002 §2).
-// Shared by the Durable Object server and the browser client.
+// Wire protocol frames (docs/contract.md). Shared by the Durable Object server
+// and the browser client.
 //
-// One ordered stream per DO. The client tracks a single cursor (appliedSeq);
-// `seq` is opaque (a stringified bigint). Confirmation rides on the same stream
-// as data — `committed`/`rejected` correlate to a client `txId`; there is no
-// second ack channel (ADR-0002 C1).
+// One ordered stream per DO. Each subscription resumes from its own place in the
+// log, its token. Confirmation rides on the same stream as data:
+// `committed`/`rejected` correlate to a client `txId`.
 //
 // Predicate/order fields are typed `unknown` here and tightened to the
 // @tanstack/db expression IR in M5.
 
 export type Cursor = string
 
-/** A position in its plain decimal form, the only form the server accepts as a
- *  `sub`'s `since`: no sign, no leading zero, at most 19 digits, the length of
- *  SQLite's largest INTEGER (2^63 - 1) (ADR-0012 amendment 2026-11-17). */
+/** A position in its plain decimal form, the only form the server accepts in a
+ *  token: no sign, no leading zero, at most 19 digits, the length of SQLite's
+ *  largest INTEGER (2^63 - 1) (ADR-0012 amendment 2026-11-17). */
 export const POSITION = /^(0|[1-9][0-9]{0,18})$/
+
+/** A subscription's place in a log: it holds every row of the object that
+ *  matches it, as of `seq`. Position 0 is a place too; no token means none. */
+export interface Token {
+  logId: string
+  seq: Cursor
+}
 export type TxId = string
 
 /** The version both ends name in their hello. Raise it when a peer of the
@@ -52,8 +58,8 @@ export type ClientFrame =
       orderBy?: WireOrderBy
       limit?: number
       offset?: number
-      cursor?: WireExpression
-      since?: Cursor
+      /** Resume from here. Without it, or when it cannot prove the rows, the answer is a snapshot. */
+      token?: Token
     }
   | { t: "unsub"; subId: string }
   | { t: "mut"; txId: TxId; collection: string; ops: Array<MutOp> }
@@ -85,16 +91,15 @@ export type ServerFrame =
   // Answers the client's hello. `logId` names the object's log: made once with
   // its storage, so another id means another history.
   | { t: "hello"; v: number; logId: string }
-  // Snapshot rows (full row) then a boundary; client truncates + applies.
+  // Every row a subscription matches, then a boundary: the client replaces what
+  // the subscription held, and its token becomes `seq`.
   | { t: "snap"; sub: string; key: unknown; row: unknown; seq: Cursor }
   | { t: "snap-end"; sub: string; seq: Cursor }
-  // Live delta; `cols` is a partial (top-level) patch, absent for delete.
+  // The latest state of a changed row, whole; `cols` is absent for a delete.
   | { t: "d"; sub: string; key: unknown; op: RowOp; cols?: Record<string, unknown>; seq: Cursor }
-  // Batch boundary — client commits the buffered sync transaction here.
-  // `sub` scopes a CATCH-UP's terminal to its subscription (ADR-0011 D3): a
-  // transient hydration catch-up must distinguish its own terminal from a
-  // coalescer/barrier boundary, or it unsubscribes early and drops its own
-  // deltas. Absent on broadcast boundaries (additive, backwards-compatible).
+  // Batch boundary: the client applies the deltas before it. With `sub`, that one
+  // subscription's catch-up is complete. Without, a broadcast is, for every
+  // subscription that is already live on this socket.
   | { t: "uptodate"; seq: Cursor; sub?: string }
   // Mutation receipt (the no-subscription-match path lives here; ADR-0002 C1/C2).
   | { t: "committed"; txId: TxId; seq: Cursor; result?: unknown }
@@ -102,9 +107,8 @@ export type ServerFrame =
   // The one answer to a `sub` or `fetch` the server could not serve. `id` is the
   // subId or the fetchId. A refused sub is not registered.
   | { t: "error"; request: "sub" | "fetch"; id: string; code: ReadErrorCode }
-  // A valid sub needs a new baseline: the client truncates and a snapshot
-  // follows (ADR-0002 C5).
-  | { t: "reset"; sub?: string }
+  // The token cannot prove this subscription's rows; a snapshot follows.
+  | { t: "reset"; sub: string }
   // Response to a `fetch`: the page's rows, in one frame (no live sub).
   | { t: "page"; fetchId: string; rows: Array<unknown>; seq: Cursor }
 

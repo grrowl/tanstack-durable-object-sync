@@ -6,7 +6,7 @@ import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
-import { sayHello } from "./hello.ts"
+import { sayHello, tokenAt } from "./hello.ts"
 
 // WHY: these tests pin three load-bearing invariants in the server's error paths:
 //   1. Atomicity — a failed mutation leaves no partial state; nothing is applied
@@ -343,7 +343,7 @@ describe("retention floor reconnect reset", () => {
 
     // Open a new socket and subscribe with since="1" — strictly below floor-1.
     const ws2 = await openWs(`/sync/${room}`)
-    send(ws2, { t: "sub", subId: "s1", collection: "messages", since: "1" })
+    send(ws2, { t: "sub", subId: "s1", collection: "messages", token: tokenAt(ws2, "1") })
     // Expect: reset for s1, then snap frames for both rows, then snap-end.
     const frames = await collectUntil(ws2, (f) => f.t === "snap-end")
 

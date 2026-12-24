@@ -34,7 +34,6 @@ import {
   currentSeq,
   ensureTriggers,
   getDrainCursor,
-  highWaterSeq,
   hydrateRows,
   initSchema,
   logId,
@@ -136,18 +135,22 @@ export interface SyncApi<Env, TUser> {
   drainAndBroadcast(): void
 }
 
-/** One consistent snapshot read for SSR (ADR-0011 D1): the request shape and
- *  result of `readSyncSnapshot`, callable over the DO binding as plain RPC. */
+/** One read at one moment: a page of rows, or with a `cursor` the rows that tie
+ *  with the boundary and then the page after it. The socket's `fetch` and the
+ *  render's `readSyncSnapshot` RPC ask for the same thing. */
 export interface SyncSnapshotReq {
   collection: string
   where?: unknown
+  cursor?: { whereFrom: unknown; whereCurrent: unknown }
   orderBy?: unknown
   limit?: number
 }
 export type SyncSnapshotRes =
-  | { rows: Array<Record<string, SqlStorageValue>>; cursor: string }
+  | { rows: Array<Row> }
   // The read could not be served. A value, because an error keeps no fields over RPC.
   | { error: ReadErrorCode }
+
+type Row = Record<string, SqlStorageValue>
 
 /** The surface the mixin adds to `Base`. The four methods are real, runtime-
  *  dispatched overrides so workerd finds them on the prototype;
@@ -419,57 +422,37 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       // ---- runtime-dispatched overrides --------------------------------------
 
       /**
-       * One consistent snapshot of a collection plus a durable resume cursor,
-       * WITHOUT a WebSocket — the SSR read path (ADR-0011 D1). A read it cannot
-       * serve resolves with the same error code a socket read gets.
+       * One consistent read of a collection WITHOUT a WebSocket: what a server
+       * render uses. A read it cannot serve resolves with the same error code a
+       * socket read gets.
        *
        * `request` is REQUIRED and runs through the SAME gate as the WS upgrade:
        * the configured `parseAttachment` — pass the claims-bearing Request the
        * worker already forges (or forwards) for the socket path. One hook guards
        * both paths, so an author's tenant check cannot be silently bypassed by
-       * the read path (and the minted claims are the seam where uniform
-       * read-scoping would land, on subs and snapshots alike). A rejecting
-       * parseAttachment rejects the RPC. The await happens BEFORE the reads:
-       * rows and cursor are still taken at one position (synchronous SQLite,
-       * no await between them).
-       *
-       * The cursor is the durable high-water mark, not bare `currentSeq` — see
-       * `highWaterSeq`. A cursor of "0" honestly means "no resume point" and the
-       * client must reconcile a fresh snapshot instead of catching up.
+       * the read path. A rejecting parseAttachment rejects the RPC.
        *
        * BLOB parity (ADR-0017): the WS path's codec normalizes bare ArrayBuffer
        * to Uint8Array; RPC structured clone would leak ArrayBuffer through, so
        * rows are normalized here — one blob shape on both paths.
        */
       async readSyncSnapshot(req: SyncSnapshotReq, request: Request): Promise<SyncSnapshotRes> {
-        await this.#parseAttachmentHook(request) // the one gate (claims unused until read-scoping exists)
+        await this.#parseAttachmentHook(request)
         try {
-          return this.#readSnapshot(req)
+          const rows = this.#compileRead(req)().map((row) => {
+            let out: Row | undefined
+            for (const [k, v] of Object.entries(row)) {
+              if (v instanceof ArrayBuffer) {
+                out ??= { ...row }
+                out[k] = new Uint8Array(v) as unknown as SqlStorageValue
+              }
+            }
+            return out ?? row
+          })
+          return { rows }
         } catch (e) {
           return { error: this.#readError("snapshot read", req.collection, e) }
         }
-      }
-
-      #readSnapshot(req: SyncSnapshotReq): SyncSnapshotRes {
-        const coll = this.#collection(req.collection)
-        const query = compileSubsetQuery(req.collection, {
-          pk: coll.pk,
-          where: req.where,
-          orderBy: req.orderBy,
-          limit: req.limit,
-        })
-        this.#refuseUnknownColumns(coll.table, query.columns)
-        const rows = Array.from(this.#sql.exec(query.sql, ...query.params)).map((row) => {
-          let out: Record<string, SqlStorageValue> | undefined
-          for (const [k, v] of Object.entries(row)) {
-            if (v instanceof ArrayBuffer) {
-              out ??= { ...row }
-              out[k] = new Uint8Array(v) as unknown as SqlStorageValue
-            }
-          }
-          return out ?? row
-        }) as Array<Record<string, SqlStorageValue>>
-        return { rows, cursor: String(highWaterSeq(this.#sql)) }
       }
 
       override async fetch(req: Request): Promise<Response> {
@@ -696,7 +679,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
             return (
               isNonEmptyString(f["subId"]) &&
               isNonEmptyString(f["collection"]) &&
-              (absent(f["since"]) || (typeof f["since"] === "string" && POSITION.test(f["since"]))) &&
+              (absent(f["token"]) || isToken(f["token"])) &&
               (absent(f["limit"]) || typeof f["limit"] === "number") &&
               (absent(f["offset"]) || typeof f["offset"] === "number")
             )
@@ -753,59 +736,38 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
       }
 
-      /** One-shot paginated page fetch — a subset snapshot, NO live registration.
-       *  Used by the client for cursor load-more; the window's live deltas already
-       *  flow via the `sub` on the query's `where`.
-       *
-       *  The frame mirrors @tanstack/db's `LoadSubsetOptions` (ADR-0005): a base
-       *  `where` plus a raw `cursor` (whereFrom/whereCurrent, which exclude the base). We compose
-       *  `base AND whereCurrent` (ties, unbounded) and `base AND whereFrom` (next
-       *  page, bounded by `limit`) as TWO SELECTs in ONE handler turn: synchronous
-       *  SQLite, no `await` between them, so both observe the same database at one
-       *  `seq`. The page therefore slots into the delta stream at a single position
-       *  — a concurrent mutation is either reflected in it or arrives as a delta
-       *  AFTER it, never split across the two reads (ADR-0003). */
+      /** One page of rows, with no live registration. What is queued for this
+       *  socket goes first, so a page is never older than a delta after it. */
       #handleFetch(ws: WebSocket, frame: Extract<ClientFrame, { t: "fetch" }>): void {
         try {
           refuseLongId(frame.fetchId)
-          const coll = this.#collection(frame.collection)
-          // A cursor must carry BOTH halves (TanStack's CursorExpressions always
-          // does). A missing `whereCurrent` would otherwise compose to an empty
-          // predicate and run the ties SELECT unbounded — a silent full-table scan,
-          // which the operator floor exists to forbid.
-          if (frame.cursor != null && (frame.cursor.whereCurrent == null || frame.cursor.whereFrom == null)) {
-            throw new ReadRefusal("UNSUPPORTED_QUERY", "malformed cursor")
-          }
+          const read = this.#compileRead(frame)
           this.#broadcaster.flushOne(ws)
-          const seq = String(currentSeq(this.#sql))
-          const rows: Array<unknown> = []
-          // Cursor present: ties first (base AND whereCurrent, unbounded boundary
-          // set), then the bounded next page (base AND whereFrom). The cursor
-          // expressions arrive raw — excluding the base — so we compose them here.
-          // No cursor: a plain bounded `where` read. Both are compiled and their
-          // columns checked before either runs.
-          const tq =
-            frame.cursor != null
-              ? compileSubsetQuery(frame.collection, {
-                  pk: coll.pk,
-                  where: andPredicates(frame.where, frame.cursor.whereCurrent),
-                  orderBy: frame.orderBy,
-                })
-              : undefined
-          const nextWhere = frame.cursor != null ? andPredicates(frame.where, frame.cursor.whereFrom) : frame.where
-          const nq = compileSubsetQuery(frame.collection, {
-            pk: coll.pk,
-            where: nextWhere,
-            orderBy: frame.orderBy,
-            limit: frame.limit,
-          })
-          this.#refuseUnknownColumns(coll.table, [...(tq?.columns ?? []), ...nq.columns])
-          if (tq) rows.push(...Array.from(this.#sql.exec(tq.sql, ...tq.params)))
-          rows.push(...Array.from(this.#sql.exec(nq.sql, ...nq.params)))
-          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows, seq })
+          this.#send(ws, { t: "page", fetchId: frame.fetchId, rows: read(), seq: String(currentSeq(this.#sql)) })
         } catch (e) {
           this.#refuseRead(ws, "fetch", frame.fetchId, e)
         }
+      }
+
+      /** Compile a read and check its columns, or throw. The function it returns
+       *  runs it. With a cursor that is two SELECTs in one turn, so both halves see
+       *  the same database: first the rows that tie with the boundary, all of them,
+       *  then the next page, bounded by `limit` (ADR-0003, ADR-0005). */
+      #compileRead(req: SyncSnapshotReq & { offset?: number }): () => Array<Row> {
+        const coll = this.#collection(req.collection)
+        const { cursor, orderBy, limit } = req
+        // A missing `whereCurrent` would compose to an empty predicate and run the
+        // ties SELECT unbounded: the full scan the operator floor exists to forbid.
+        if (cursor != null && (cursor.whereCurrent == null || cursor.whereFrom == null)) {
+          throw new ReadRefusal("UNSUPPORTED_QUERY", "malformed cursor")
+        }
+        const selects =
+          cursor != null
+            ? [{ where: andPredicates(req.where, cursor.whereCurrent) }, { where: andPredicates(req.where, cursor.whereFrom), limit }]
+            : [{ where: req.where, limit, offset: req.offset }]
+        const queries = selects.map((s) => compileSubsetQuery(coll.table, { pk: coll.pk, orderBy, ...s }))
+        this.#refuseUnknownColumns(coll.table, queries.flatMap((q) => q.columns))
+        return () => queries.flatMap((q) => Array.from(this.#sql.exec<Row>(q.sql, ...q.params)))
       }
 
       #collection(name: string): { table: string; pk: string } {
@@ -852,8 +814,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
        * Apply a mutation atomically and confirm on the single ordered stream.
        *
        * Order is the load-bearing invariant (ADR-0002 C1): this connection's
-       * matched deltas are flushed BEFORE its `committed` frame, so the client's
-       * single cursor only ever advances over a contiguous applied prefix and the
+       * matched deltas are flushed BEFORE its `committed` frame, so the
        * optimistic overlay is never dropped before the authoritative row lands.
        */
       async #handleMut(ws: WebSocket, f: Extract<ClientFrame, { t: "mut" }>): Promise<void> {
@@ -1075,10 +1036,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
 
       #replayReceipt(ws: WebSocket, txId: string, seen: SeenTx): void {
         if (seen.ok) {
-          // `committed` advances the client's cursor: flush this socket's pending
-          // deltas first (ADR-0002 C1 / 0011 C1′). A duplicate that waited on an
-          // in-flight attempt replays right after that commit, while the commit's
-          // delta for this socket is still in the coalescer.
+          // The writer's own deltas go before its receipt here too. A duplicate that
+          // waited on an in-flight attempt replays right after that commit, while the
+          // commit's delta for this socket is still in the coalescer.
           this.#broadcaster.flushOne(ws)
           this.#send(ws, { t: "committed", txId, seq: seen.cursor ?? "0", result: decodeResult(seen.result) })
         } else {
@@ -1218,26 +1178,15 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // Lower where/orderBy/limit/offset into SQLite. An un-lowerable predicate
         // (outside the supported floor, or over one of SQLite's limits) is
         // rejected, not silently full-scanned.
-        const query = compileSubsetQuery(frame.collection, {
-          pk: coll.pk,
-          where: frame.where,
-          orderBy: frame.orderBy,
-          limit: frame.limit,
-          offset: frame.offset,
-        })
-        this.#refuseUnknownColumns(coll.table, query.columns)
+        const read = this.#compileRead(frame)
         // The predicate's stored form (`_sync_subs.where_ir`) must fit SQLite's
         // value cap too: tagged values (Dates, bigints) can make it far larger
         // than the compiled query's own parameters.
         const whereIr = encodeWhere(frame.where)
         if (whereIr !== null && valueTooLarge(whereIr)) throw new ReadRefusal("LIMIT", "predicate too large to store")
 
-        // C1′ (ADR-0011, generalizing ADR-0002 C1): what follows is a synchronous
-        // cursor-advancing emission — a snapshot's `snap-end` or a catch-up's
-        // `uptodate` carries the CURRENT seq, which may include changes whose
-        // deltas are still buffered in the coalescer for this socket. Flush them
-        // first, or the client's cursor claims a seq it never applied and a drop
-        // before the tick loses the write (reconnect resumes past it).
+        // What is queued for this socket goes first, so what follows is never older
+        // than a delta after it (a sub that replaces its id has queued deltas).
         this.#broadcaster.flushOne(ws)
 
         const sub = this.#subs.add(ws, frame.subId, frame.collection, frame.where)
@@ -1248,29 +1197,22 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         if (sid) persistSub(this.#sql, sid, frame.subId, frame.collection, whereIr)
         const seq = String(currentSeq(this.#sql))
 
-        // Reconnect catch-up: a `since` cursor asks for changes after that point
-        // rather than a fresh snapshot. Serve a windowed delta while the change log
-        // still reaches back that far; otherwise fall back to reset + snapshot.
-        //
-        // The floor is `minChangeSeq` — no persisted watermark needed (ADR-0009).
-        // A `since` past the head was never given out by this object (its
-        // storage was reset, or the client is wrong), so it snapshots too
-        // (ADR-0012 amendment 2026-11-17). The guard bounds `since` to 19
-        // digits; `Number` is exact up to 2^53, and the server reads its own
-        // positions as numbers too, so the comparison is as exact as `seq`.
-        const since = frame.since != null ? Number(frame.since) : 0
-        if (since > 0) {
-          const floor = minChangeSeq(this.#sql)
-          if (floor !== 0 && since >= floor - 1 && since <= Number(seq)) {
-            this.#emitCatchUp(ws, sub, coll, since, seq)
-            return
-          }
+        // Resume: a token of this log, not past its head, with every later change
+        // still in the log, proves the rows. It gets the changes since. Anything else
+        // gets `reset` and a snapshot, like a first read. `Number` is exact up to
+        // 2^53, and the server reads its own positions as numbers too.
+        const { token } = frame
+        if (token != null && token.logId === logId(this.#sql)) {
+          const since = Number(token.seq)
+          // An emptied log proves only its head.
+          const floor = minChangeSeq(this.#sql) || Number(seq) + 1
+          if (since >= floor - 1 && since <= Number(seq)) return this.#emitCatchUp(ws, sub, coll, since, seq)
         }
 
         // Every row is read before this sub's first frame (the fallback's `reset`
         // included), so a read that throws has sent the client nothing to undo.
-        const rows = Array.from(this.#sql.exec(query.sql, ...query.params)) as Array<Record<string, SqlStorageValue>>
-        if (since > 0) this.#send(ws, { t: "reset", sub: frame.subId })
+        const rows = read()
+        if (token != null) this.#send(ws, { t: "reset", sub: frame.subId })
         for (const row of rows) {
           this.#send(ws, { t: "snap", sub: frame.subId, key: row[coll.pk], row, seq })
         }
@@ -1318,8 +1260,6 @@ export function Syncable<Env = unknown, TUser = unknown>() {
             this.#send(ws, { t: "d", sub: sub.subId, key, op: change.op, cols: row, seq })
           }
         }
-        // Sub-scoped terminal: this catch-up is one subscription's bootstrap, not
-        // a socket-wide boundary (ADR-0011 D3). Still advances the client cursor.
         this.#send(ws, { t: "uptodate", seq, sub: sub.subId })
       }
 
@@ -1390,8 +1330,8 @@ function clip(s: string): string {
 
 /** The longest `subId`, `fetchId` or `txId` a client may send, in UTF-8 bytes,
  *  the form in which an id is stored and sent. The library's own ids are ASCII
- *  and at most 158 bytes: a table name of at most MAX_NAME_BYTES, `#fetch#` or
- *  `#hydrate#`, and a counter of at most 21 digits, or a UUID (36). A frame
+ *  and at most 158 bytes: a table name of at most MAX_NAME_BYTES, `#fetch#`,
+ *  and a counter of at most 21 digits, or a UUID (36). A frame
  *  over it is refused with its own reply, and nothing is stored (ADR-0012
  *  amendment 2026-11-17). */
 const MAX_ID_BYTES = 256
@@ -1404,6 +1344,11 @@ class ReadRefusal extends Error {
   ) {
     super(detail)
   }
+}
+
+function isToken(v: unknown): boolean {
+  const { logId, seq } = v as { logId?: unknown; seq?: unknown }
+  return typeof logId === "string" && typeof seq === "string" && POSITION.test(seq)
 }
 
 function refuseLongId(id: string): void {

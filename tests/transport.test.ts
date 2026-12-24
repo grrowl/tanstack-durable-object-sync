@@ -2,6 +2,8 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { MutationRejectedError, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import type { ClientFrame } from "../src/wire/frames.ts"
+import { createFrameCodec } from "../src/wire/frame-codec.ts"
+import { recorder } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY: the transport is the client half of the inversion. These drive the real
@@ -19,6 +21,8 @@ type TestApi = {
   }
 }
 
+const codec = createFrameCodec()
+
 function connect(room: string): Promise<WebSocketTransport<TestApi>> {
   const t = new WebSocketTransport<TestApi>({
     url: `https://example.com/sync/${room}`,
@@ -31,21 +35,6 @@ function connect(room: string): Promise<WebSocketTransport<TestApi>> {
     },
   })
   return t.connect().then(() => t)
-}
-
-function recorder(): { events: Array<Array<unknown>>; handler: import("../src/client/transport.ts").SubHandler } {
-  const events: Array<Array<unknown>> = []
-  return {
-    events,
-    handler: {
-      onSnap: (k, r) => events.push(["snap", k, r]),
-      onSnapEnd: () => events.push(["snap-end"]),
-      onDelta: (op, k, c) => events.push(["d", op, k, c]),
-      onUptodate: () => events.push(["uptodate"]),
-      onReset: () => events.push(["reset"]),
-      onError: () => {},
-    },
-  }
 }
 
 async function waitFor(pred: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -79,30 +68,17 @@ describe("WebSocketTransport (M3 client)", () => {
     t.close()
   })
 
-  it("confirms a mutation only after its delta is applied, advancing the cursor", async () => {
+  it("confirms a mutation only after its delta is applied", async () => {
     const t = await connect("tr-mut")
     const { events, handler } = recorder()
     t.subscribe("s1", "messages", handler)
     await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end"))
 
-    expect(t.appliedCursor).toBe("0")
     const res = await t.sendMut(mut("x1", "a", "hi"))
     expect(res).toBeDefined()
     // sendMut resolved on `committed`; the delta must already be applied (C1).
     expect(events.some((e) => e[0] === "d" && e[1] === "insert")).toBe(true)
-    expect(BigInt(t.appliedCursor)).toBeGreaterThan(0n)
-    t.close()
-  })
-
-  it("awaitSeq resolves once the applied cursor reaches the target", async () => {
-    const t = await connect("tr-await")
-    const { events, handler } = recorder()
-    t.subscribe("s1", "messages", handler)
-    await t.connect()
-    await waitFor(() => events.some((e) => e[0] === "snap-end"))
-    await t.sendMut(mut("x1", "a", "hi"))
-    await expect(t.awaitSeq(t.appliedCursor)).resolves.toBeUndefined()
     t.close()
   })
 
@@ -137,6 +113,33 @@ describe("WebSocketTransport (M3 client)", () => {
     const t = new WebSocketTransport({ url: "ws://x", open: async () => fake as unknown as WebSocketLike })
     await t.connect()
     expect(fake.binaryType).toBe("arraybuffer")
+    t.close()
+  })
+
+  it("unsubscribing while the dial is in flight sends no ghost sub", async () => {
+    // The server would persist a subscription nothing consumes (ADR-0019).
+    let openNow!: (ws: WebSocketLike) => void
+    const sent: Array<ClientFrame> = []
+    let onMessage!: (ev: { data?: unknown }) => void
+    const ws: WebSocketLike = {
+      send: (data) => {
+        if (!answersHello(data, (_type, ev) => onMessage(ev))) sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
+      close: () => {},
+      addEventListener: (type, l) => void (type === "message" && (onMessage = l)),
+      removeEventListener: () => {},
+    }
+    const t = new WebSocketTransport({
+      url: "wss://fake",
+      reconnectDelay: 1,
+      open: () => new Promise<WebSocketLike>((r) => (openNow = r)),
+    })
+    const { handler } = recorder()
+    t.subscribe("s1", "messages", handler) // parks on the pending open
+    t.unsubscribe("s1") // no socket yet: nothing to send the unsub on
+    openNow(ws)
+    await t.connect()
+    expect(sent.filter((f) => f.t === "sub")).toEqual([])
     t.close()
   })
 })

@@ -1,17 +1,13 @@
 import { env, runInDurableObject } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 
-// WHY (ADR-0011 D1): SSR needs a snapshot + resume cursor out of the DO
-// WITHOUT a WebSocket. The cursor must be a DURABLE high-water mark — not
-// MAX(_sync_changes.seq), which retention can prune to 0 while the table still
-// has rows. A bogus cursor 0 against live rows means a delete landing between
-// render and hydration strands a stale row forever (the client can't resume,
-// and a fresh snapshot doesn't carry tombstones). These pin: rows+cursor read
-// at one position, predicate pushdown, fail-loud on unknown collections, and
-// the high-water surviving a pruned-empty changelog.
+// WHY (docs/contract.md line 16): a server render reads rows out of the DO without
+// a WebSocket. Each read runs through the same gate as the upgrade, sees the object
+// at one moment (a page with a cursor too), and fails with the code a socket read
+// would get. It carries no position: the browser takes its own snapshot.
 
-type SnapshotReq = { collection: string; where?: unknown; orderBy?: unknown; limit?: number }
-type SnapshotRes = { rows: Array<Record<string, unknown>>; cursor: string }
+type SnapshotReq = { collection: string; where?: unknown; cursor?: { whereFrom: unknown; whereCurrent: unknown }; orderBy?: unknown; limit?: number }
+type SnapshotRes = { rows: Array<Record<string, unknown>> }
 
 function stubFor(room: string): DurableObjectStub {
   return env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
@@ -40,24 +36,18 @@ describe("readSyncSnapshot RPC (SSR read path, ADR-0011 D1)", () => {
     expect(rows).toHaveLength(1)
   })
 
-  it("returns current rows and a cursor that resumes past them", async () => {
-    const room = `snap-${crypto.randomUUID()}`
+  it("answers a cursor with the rows that tie with the boundary, all of them, then the bounded page", async () => {
+    const room = `snap-cursor-${crypto.randomUUID()}`
     await runInDurableObject(stubFor(room), (_i, s) => {
-      s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('a','hi'),('b','yo')")
+      s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('a','1'),('b','2'),('c','2'),('d','3'),('e','4'),('f','5')")
     })
-
-    const { rows, cursor } = await readSyncSnapshot(room, { collection: "messages" })
-    expect(rows.map((r) => r.id).sort()).toEqual(["a", "b"])
-    // The cursor covers the snapshot: every change that produced these rows is
-    // at or below it, so a client resuming from it re-receives nothing.
-    expect(BigInt(cursor)).toBeGreaterThanOrEqual(2n)
-
-    // A later write is ABOVE the cursor — exactly what catch-up will deliver.
-    await runInDurableObject(stubFor(room), (_i, s) => {
-      s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('c','new')")
-    })
-    const after = await readSyncSnapshot(room, { collection: "messages" })
-    expect(BigInt(after.cursor)).toBeGreaterThan(BigInt(cursor))
+    const on = (name: string, value: string) => ({ type: "func", name, args: [{ type: "ref", path: ["body"] }, { type: "val", value }] })
+    const orderBy = [{ expression: { type: "ref", path: ["body"] }, compareOptions: { direction: "asc", stringSort: "lexical" } }]
+    const page = { collection: "messages", where: on("lt", "5"), orderBy, limit: 1 }
+    const { rows } = await readSyncSnapshot(room, { ...page, cursor: { whereCurrent: on("eq", "2"), whereFrom: on("gt", "2") } })
+    expect(rows.map((r) => r.id)).toEqual(["b", "c", "d"])
+    // Half a cursor would read the ties of nothing: every row.
+    expect(await readSyncSnapshot(room, { ...page, cursor: { whereFrom: on("gt", "2") } as never })).toEqual({ error: "UNSUPPORTED_QUERY" })
   })
 
   it("pushes the where predicate into the read", async () => {
@@ -88,28 +78,5 @@ describe("readSyncSnapshot RPC (SSR read path, ADR-0011 D1)", () => {
     const { rows } = await readSyncSnapshot(room, { collection: "messages" })
     expect(rows[0]!.body).toBeInstanceOf(Uint8Array)
     expect(Array.from(rows[0]!.body as Uint8Array)).toEqual([1, 2, 3])
-  })
-
-  it("keeps a durable high-water cursor when retention has pruned the changelog empty", async () => {
-    const room = `snap-prune-${crypto.randomUUID()}`
-    await runInDurableObject(stubFor(room), (_i, s) => {
-      s.storage.sql.exec("INSERT INTO messages(id,body) VALUES('a','hi')")
-    })
-    const before = await readSyncSnapshot(room, { collection: "messages" })
-    expect(BigInt(before.cursor)).toBeGreaterThan(0n)
-
-    // Simulate retention pruning the whole log away (time passing). The drain
-    // cursor in _sync_meta is the durable survivor the high-water must use.
-    await runInDurableObject(stubFor(room), (_i, s) => {
-      s.storage.sql.exec(
-        "INSERT INTO _sync_meta(k,v) VALUES('drain_cursor', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-        String(before.cursor),
-      )
-      s.storage.sql.exec("DELETE FROM _sync_changes")
-    })
-
-    const after = await readSyncSnapshot(room, { collection: "messages" })
-    expect(after.rows).toHaveLength(1) // table rows are untouched by retention
-    expect(BigInt(after.cursor)).toBeGreaterThanOrEqual(BigInt(before.cursor)) // never regresses to 0
   })
 })

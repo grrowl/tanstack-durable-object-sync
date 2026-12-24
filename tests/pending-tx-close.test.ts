@@ -9,6 +9,7 @@ import {
 } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { silent } from "./handlers.ts"
 import { answersHello } from "./hello.ts"
 
 // WHY (issue #39 / ADR-0021, docs/contract.md line 10): an in-flight mut/call
@@ -22,10 +23,6 @@ import { answersHello } from "./hello.ts"
 //     sent write settles with ConnectionLostError: the outcome is unknown.
 
 const codec = createFrameCodec()
-
-function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
-}
 
 async function waitFor(pred: () => boolean, timeoutMs = 3000): Promise<void> {
   const start = Date.now()
@@ -107,7 +104,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await waitFor(() => fakes.length === 1)
 
@@ -145,7 +142,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
     await waitFor(() => fakes.length === 1)
 
@@ -172,7 +169,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
         return f.ws
       },
     })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     const p = t.sendMut(mut("T5", "a", "hi"))
     await waitFor(() => fakes[0]?.sent.some((f) => f.t === "mut") === true)
 
@@ -199,7 +196,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — transpor
   it("rejects a CONCURRENT duplicate in-flight txId loud (never corrupts the first waiter)", async () => {
     const fake = makeFake()
     const t = new WebSocketTransport({ url: "wss://x", open: () => fake.ws, timeoutMs: 60_000 })
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     const first = t.sendMut(mut("DUP", "a", "one"))
@@ -301,7 +298,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // Fire the mutation. The server commits + records it, broadcasts the delta,
@@ -342,7 +339,7 @@ describe("in-flight mut settlement across an unexpected close (#39) — full-sta
       },
     })
     await t.connect()
-    t.subscribe("s1", "messages", noopHandler())
+    t.subscribe("s1", "messages", silent())
     await t.connect()
 
     // FORBIDDEN body → the server records a rejection; the wrapper swallows it.
