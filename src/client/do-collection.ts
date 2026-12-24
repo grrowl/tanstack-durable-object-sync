@@ -413,6 +413,8 @@ export function doCollectionOptions(opts: {
         watches.add(w)
         const handler: SubHandler = {
           onSnapshot: (rows) => {
+            // A render's read cannot be called back, so it can answer after a release.
+            if (!watches.has(w)) return
             w.bootstrapped = true
             const receipt = holdRows(rows, w)
             w.accept()
@@ -579,12 +581,14 @@ export function doCollectionOptions(opts: {
     // The sub id is fresh per sync run, so a replaced run's late frames find no
     // handler (ADR-0023 D8).
     const subId = `${table}#${++subSeq}`
+    let running = true
     if (complete) markReady()
     transport.subscribe(
       subId,
       table,
       {
         onSnapshot: (rows) => {
+          if (!running) return // a render's read cannot be called back
           transact(() => rows.forEach((row) => write({ type: "insert", value: row })), { snapshot: true })
           complete = true
           markReady()
@@ -599,6 +603,7 @@ export function doCollectionOptions(opts: {
       where,
     )
     return () => {
+      running = false
       complete = false // core drops the rows, or a `reload()` wants new ones
       transport.unsubscribe(subId)
     }

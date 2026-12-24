@@ -1,4 +1,4 @@
-import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq } from "@tanstack/db"
+import { and, BTreeIndex, collectionOptions, createCollection, createLiveQueryCollection, DbClient, eq } from "@tanstack/db"
 import { env, runInDurableObject } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -274,6 +274,68 @@ describe("on-demand reads during SSR are answered", () => {
     })
     expect(win.status).toBe("ready")
     expect(win.toArray.map((r) => r.body)).toEqual(rows.slice(10).reverse())
+  })
+})
+
+// WHY: a render cannot call back a read it has sent. Its answer is from before the
+// query was released, and a row in it may be gone by now. Nothing keeps such a row
+// live, so the next query for the same rows must not get it.
+describe("a read that answers after its query was released", () => {
+  for (const arrives of ["before", "after"] as const) {
+    it(`brings no deleted row into the next query, which mounts ${arrives === "before" ? "after" : "before"} it arrives`, async () => {
+      const room = `ssrt-released-${crypto.randomUUID()}`
+      await seed(room, [["a", "keep"]])
+      const read = makeRead(room)
+      let first: (() => void) | undefined
+      let reads = 0
+      const transport = new SsrSnapshotTransport<Api>({
+        read: async (req) => {
+          const answer = await read(req)
+          if (++reads === 1) await new Promise<void>((r) => (first = r))
+          return answer
+        },
+      })
+      const messages = onDemand(transport)
+      const keep = () => createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(m.body, "keep")))
+      const released = keep()
+      void released.preload().catch(() => {})
+      await expect.poll(() => first).toBeDefined()
+      await released.cleanup()
+      await exec(room, "DELETE FROM messages")
+
+      const next = keep()
+      if (arrives === "after") await next.preload()
+      first!()
+      await new Promise((r) => setTimeout(r, 20))
+      if (arrives === "before") await next.preload()
+      expect([next.status, ids(next), messages.size]).toEqual(["ready", [], 0])
+      expect(reads).toBe(2)
+    })
+  }
+
+  it("does not make an eager collection that was cleaned up pass for loaded", async () => {
+    // The page would tell the browser that an empty collection was loaded whole.
+    const room = `ssrt-cleaned-${crypto.randomUUID()}`
+    await seed(room, [["a", "keep"]])
+    const read = makeRead(room)
+    let answer: (() => void) | undefined
+    const transport = new SsrSnapshotTransport<Api>({
+      read: async (req) => {
+        const rows = await read(req)
+        await new Promise<void>((r) => (answer = r))
+        return rows
+      },
+    })
+    const client = new DbClient()
+    const messages = client.collection(
+      collectionOptions(doCollectionOptions({ transport, table: "messages", getKey: (r) => r.id }) as never) as never,
+    ) as unknown as { preload: () => Promise<void>; cleanup: () => Promise<void> }
+    void messages.preload().catch(() => {})
+    await expect.poll(() => answer).toBeDefined()
+    await messages.cleanup()
+    answer!()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(client.dehydrate().collections[0]).toMatchObject({ rows: [], syncMeta: undefined })
   })
 })
 

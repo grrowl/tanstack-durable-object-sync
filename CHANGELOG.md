@@ -193,6 +193,8 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A server render does not use a read whose query was released.** The answer of
+  such a read could put a row that was deleted in the meantime into the next query.
 - **A server-rendered page can no longer leave out or keep rows for good.** A
   collection that the render created but did not load could stay without its older
   rows. An on-demand query mounted later could show a row that was deleted after
