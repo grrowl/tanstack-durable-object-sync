@@ -164,6 +164,12 @@ export type ReconnectDelayFn = (attempt: number, closeCode?: number, closeReason
  *  reasons. Compared when the socket goes away: no timer. */
 const HEALTHY_OPEN_MS = 5_000
 
+/** Heartbeat, when the server's hello says it answers pings: a "ping" after this
+ *  long with nothing received, and the socket is lost when nothing comes back in
+ *  time. The runtime answers it, so it does not wake the object. */
+const PING_AFTER_MS = 25_000
+const PONG_WITHIN_MS = 10_000
+
 /** The default pacing: capped exponential backoff with full jitter — a uniform
  *  delay in [0, min(cap, base·2^(attempt−1))], cap 30 s (never below the base). */
 export function defaultReconnectDelay(baseMs: number, capMs = 30_000): ReconnectDelayFn {
@@ -183,7 +189,9 @@ export interface TransportOptions {
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
   /** The time limit in ms for a dial with its hello, a first read, a page and a
    *  write. Each counts from the moment it was asked for, retries included, and
-   *  is never restarted. Default 10 000. Raise it for a large eager collection. */
+   *  is never restarted. The catch-up after a drop has the same limit, and counts
+   *  only time with a socket open, at least a tenth of the limit for each socket.
+   *  Default 10 000. Raise it for a large eager collection. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
    *  jittered-backoff policy (`defaultReconnectDelay`) — the attempt-1 jitter
@@ -210,9 +218,10 @@ interface Subscription {
   rows: Array<unknown>
   changes: Array<RowChange>
   /** Runs while this sub waits for its answer: a first read from its
-   *  registration, a live one from the first socket that opened after a drop.
-   *  Later sockets do not restart it. */
+   *  registration, a catch-up while a socket is open. */
   timer: ReturnType<typeof setTimeout> | null
+  /** What is left of a catch-up's time limit in ms. Null before the first answer. */
+  left: number | null
 }
 
 interface Page {
@@ -311,10 +320,14 @@ export class WebSocketTransport<Api = unknown> {
   /** Consecutive reconnect attempts since the last connection that stayed
    *  open `HEALTHY_OPEN_MS`; the 1-based value passed to the policy. */
   private reconnectAttempt = 0
-  /** When the current socket was installed. */
+  /** When the last socket opened, on the clock that timers follow: unlike
+   *  `Date.now()` it does not jump. */
   private wsOpenedAt = 0
-  /** The one backoff timer. */
+  /** The one backoff timer, and what it runs. */
   private retryTimer: ReturnType<typeof setTimeout> | null = null
+  private retryNow: () => void = () => {}
+  /** Runs until the next ping, then until its answer is due. */
+  private heartbeat: ReturnType<typeof setTimeout> | undefined
   /** What the last lost socket or failed dial said: the cause of a time limit. */
   private lastFailure: unknown
 
@@ -363,8 +376,6 @@ export class WebSocketTransport<Api = unknown> {
       if (this.ended) return
       this.dialing = null
       this.retry(e)
-      // Never sent, so the outcome is known: tell the caller now.
-      for (const [txId, w] of this.writes) if (w.logId === null) take(this.writes, txId)!.reject(e)
       for (const id of this.pages.keys()) take(this.pages, id)!.reject(e)
     })
     return p
@@ -378,6 +389,7 @@ export class WebSocketTransport<Api = unknown> {
       const fail = (e: unknown): void => {
         waiting = false
         closeQuietly(socket)
+        this.pauseCatchUps()
         reject(e)
       }
       signal.addEventListener("abort", () => fail(signal.reason), { once: true })
@@ -386,6 +398,7 @@ export class WebSocketTransport<Api = unknown> {
         if (!waiting) return closeQuietly(ws)
         // The server can be reached, so from here on a live sub that stays without
         // its catch-up is stale without a sign.
+        this.wsOpenedAt = performance.now()
         for (const [subId, sub] of this.subs) this.startLimit(subId, sub)
         // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
         // binary frames arrive as ArrayBuffer (workerd already does). Without this
@@ -398,8 +411,9 @@ export class WebSocketTransport<Api = unknown> {
         // Only the CURRENT socket speaks for the stream: once detached, its queued
         // frames and its late close are ignored.
         ws.addEventListener("message", (ev) => {
-          // Every frame is binary. A text message is the app's own, such as the
-          // object's "pong" to a keepalive "ping" sent by a custom `open`.
+          // Whatever arrives proves the socket alive.
+          if (this.ws === ws && this.heartbeat !== undefined) this.startHeartbeat()
+          // Every frame is binary. A text message is a "pong", or the app's own.
           if (typeof ev.data === "string") return
           if (!waiting) {
             if (this.ws === ws) this.onMessage(ev.data)
@@ -413,7 +427,7 @@ export class WebSocketTransport<Api = unknown> {
             return this.end(new TransportClosedError(message), () => this.onClosed?.(undefined, message))
           }
           waiting = false
-          this.install(ws, hello.logId)
+          this.install(ws, hello.logId, hello.ping)
           resolve()
         })
         ws.addEventListener("close", (ev) => {
@@ -430,16 +444,37 @@ export class WebSocketTransport<Api = unknown> {
 
   /** Adopt a socket and send everything pending on it: the one place where a new
    *  socket gets its subscriptions, in the order they were registered. */
-  private install(ws: WebSocketLike, logId: string): void {
+  private install(ws: WebSocketLike, logId: string, ping: boolean): void {
     this.ws = ws
     this.logId = logId
     this.dialing = null
-    this.wsOpenedAt = Date.now()
     this.lastFailure = undefined
     this.clearRetryTimer()
+    if (ping) this.startHeartbeat()
     for (const sub of this.subs.values()) if (this.ws === ws) this.sendSub(sub)
     for (const [txId, w] of [...this.writes]) if (this.ws === ws) this.sendWrite(txId, w)
     for (const page of this.pages.values()) if (this.ws === ws) this.send(page.frame)
+  }
+
+  /** Begin, or begin again, the wait for the next ping. */
+  private startHeartbeat(): void {
+    clearTimeout(this.heartbeat)
+    this.heartbeat = setTimeout(() => {
+      this.heartbeat = setTimeout(
+        () => this.lost(new Error(`the connection died: no answer to a ping within ${PONG_WITHIN_MS} ms`)),
+        PONG_WITHIN_MS,
+      )
+      this.send("ping")
+    }, PING_AFTER_MS)
+  }
+
+  /** Let go of the current socket. */
+  private detach(): void {
+    const ws = this.ws
+    this.ws = null
+    clearTimeout(this.heartbeat)
+    this.heartbeat = undefined
+    closeQuietly(ws)
   }
 
   /** The current socket is gone, unexpectedly. Subscriptions and sent writes stay,
@@ -447,17 +482,16 @@ export class WebSocketTransport<Api = unknown> {
    *  catch-up may pass, so its reader asks again. */
   private lost(cause: unknown): void {
     if (!this.ws) return
-    const ws = this.ws
-    this.ws = null
-    closeQuietly(ws)
+    this.detach()
     let silent = false
     for (const sub of this.subs.values()) {
-      if (sub.token && sub.timer !== null) silent = true
+      if (sub.left !== null && sub.timer !== null) silent = true
       sub.live = false
       sub.rows = []
       sub.changes = []
     }
-    if (!silent && Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
+    this.pauseCatchUps()
+    if (!silent && performance.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
     for (const id of this.pages.keys()) {
       take(this.pages, id)!.reject(new Error(`connection lost before the page arrived: ${id}`, { cause }))
     }
@@ -485,15 +519,20 @@ export class WebSocketTransport<Api = unknown> {
       const why = cause instanceof Error ? cause.message : String(cause)
       return this.end(new TransportClosedError(`transport ended: ${why}`, { cause }), () => this.onClosed?.(code, reason))
     }
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null
+    this.retryNow = () => {
+      this.clearRetryTimer()
       if (this.subs.size + this.writes.size + this.pages.size > 0) void this.dial()
-    }, delay)
+    }
+    this.retryTimer = setTimeout(this.retryNow, delay)
+    // A browser says when its network is back. Other runtimes may have no events.
+    globalThis.addEventListener?.("online", this.retryNow)
   }
 
   private clearRetryTimer(): void {
-    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    if (this.retryTimer === null) return
+    clearTimeout(this.retryTimer)
     this.retryTimer = null
+    globalThis.removeEventListener?.("online", this.retryNow)
   }
 
   /** End the transport for good, and settle everything pending. */
@@ -502,9 +541,7 @@ export class WebSocketTransport<Api = unknown> {
     this.ended = error
     this.clearRetryTimer()
     this.abort?.abort(error)
-    const ws = this.ws
-    this.ws = null
-    closeQuietly(ws)
+    this.detach()
     for (const [txId, w] of this.writes) {
       take(this.writes, txId)
       w.reject(w.logId === null ? error : new ConnectionLostError(undefined, txId, { cause: error }))
@@ -536,6 +573,7 @@ export class WebSocketTransport<Api = unknown> {
       rows: [],
       changes: [],
       timer: null,
+      left: null,
     }
     take(this.subs, subId)
     this.subs.set(subId, sub)
@@ -550,14 +588,33 @@ export class WebSocketTransport<Api = unknown> {
     if (take(this.subs, subId) && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
   }
 
-  /** Give `sub` its time limit, unless it is running already. */
+  /** Run the time limit of `sub`, unless it is running already. */
   private startLimit(subId: string, sub: Subscription): void {
     sub.timer ??= setTimeout(() => {
-      const error = this.timeLimit(`subscription '${subId}'`)
-      // The peer left a catch-up unanswered: whoever reads next needs another socket.
-      if (sub.token) this.lost(error)
-      this.failSub(subId, sub, error)
-    }, this.timeoutMs)
+      const { left } = sub
+      if (left === null) return this.failSub(subId, sub, this.timeLimit(`subscription '${subId}'`))
+      // The peer left a catch-up unanswered: whoever reads next needs another socket,
+      // and every catch-up that waited as long as this one is over with it.
+      const over = [...this.subs]
+        .filter(([, s]) => s.timer !== null && s.left !== null && s.left <= left)
+        .map(([id, s]) => [id, s, this.timeLimit(`subscription '${id}'`)] as const)
+      this.lost(over[0]![2])
+      for (const [id, s, error] of over) this.failSub(id, s, error)
+    }, sub.left ?? this.timeoutMs)
+  }
+
+  /** No socket is open, so the time limit of a catch-up stands still. The socket that
+   *  went away costs a tenth of the limit at least, or a server that drops every
+   *  socket at once would keep a stale feed waiting for ever. */
+  private pauseCatchUps(): void {
+    const spent = Math.max(performance.now() - this.wsOpenedAt, this.timeoutMs / 10)
+    for (const [subId, sub] of this.subs) {
+      if (sub.left === null || sub.timer === null || sub.left <= 0) continue
+      clearTimeout(sub.timer)
+      sub.timer = null
+      sub.left -= spent
+      if (sub.left <= 0) this.startLimit(subId, sub) // used up: it ends now
+    }
   }
 
   /** The one way a subscription ends by itself. */
@@ -674,7 +731,7 @@ export class WebSocketTransport<Api = unknown> {
   }
 
   /** A socket that cannot take a frame is lost. */
-  private send(data: Uint8Array): void {
+  private send(data: Uint8Array | string): void {
     try {
       this.ws!.send(data)
     } catch (e) {
@@ -762,6 +819,7 @@ export class WebSocketTransport<Api = unknown> {
     if (sub) {
       if (sub.timer) clearTimeout(sub.timer)
       sub.timer = null
+      sub.left = this.timeoutMs
       sub.live = true
     }
     return sub

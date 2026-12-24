@@ -416,8 +416,16 @@ an old bundle after a deploy, and a page reload fixes it.
 write needs it. Your collections stay usable and catch up on what they missed. A
 write that was in flight is sent again and runs once. Set the pace with
 `reconnectDelay`: a base delay in ms, or a function
-`(attempt, closeCode?, closeReason?) => number | null`. To retry at once, for
-example on the browser's `online` event, call `transport.connect()`.
+`(attempt, closeCode?, closeReason?) => number | null`. When the browser reports
+that it is back online, the transport retries at once. To do so yourself, call
+`transport.connect()`.
+
+A write made while offline waits for the connection, is sent as soon as there is
+one, and fails if there is none within its time limit.
+
+A connection can also die without a close. After 25 seconds with nothing received
+the client sends a ping, and it reconnects if no answer comes within 10 seconds. The
+runtime answers the ping, so the Durable Object stays asleep.
 
 **One time limit.** `timeoutMs` (default 10 000) is the longest a first read, a
 page of a live query, or a write waits, retries included. It does not restart when
@@ -429,9 +437,10 @@ very large table on demand. Keep `timeoutMs` well below the time the server reme
 a write (`dedupRetentionMs`, one hour by default), because a write that is sent
 again after that runs again.
 
-The same limit bounds the catch-up after a lost connection. It starts when the
-server can be reached again. While it cannot, your collections keep their rows and
-the transport keeps trying.
+The same limit bounds the catch-up after a lost connection. It counts only the time
+with a connection open, and at least a tenth of the limit for each connection that
+drops before the catch-up is complete. While there is none, your collections keep their rows and the
+transport keeps trying.
 
 **The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`
 says), or a `reconnectDelay` function that returns `null` ends the transport for
@@ -568,6 +577,9 @@ What happens in the browser:
   `await db.collection(messages).preload()` on the server. The collection then
   starts `ready` with its rendered rows, and a failed load shows in
   `collection.health.hasErrors`.
+- `useLiveSuspenseQuery` returns an empty list when the browser's own load fails, so
+  check `collection.health`, or use `useLiveQuery` where rendered rows must stay on
+  the screen.
 - The eager rows travel twice, once in the page and once over the socket. For a
   large collection, use `syncMode: "on-demand"`.
 
@@ -716,6 +728,10 @@ sockets carry a reserved tag and a plain attachment, and the mixin claims only
 upgrades whose path ends in `/_sync` (configurable) — everything else is delegated to
 your host base, so the two protocols never cross. No framework is added to this
 library's dependency graph; you supply `Base`.
+
+Turn the ping answer on with `this.sync.configure({ autoResponse: true })`, unless your
+host's own clients send a text `"ping"`. It is off over a host base, and without it a client cannot
+notice a connection that died without a close.
 
 Cohosting has a few conventions — reach `this.ctx.storage.sql` (not `this.sql`),
 keep `__pk` out of your claims, opt in to three DO-global side effects, sync only

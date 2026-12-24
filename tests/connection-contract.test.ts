@@ -489,7 +489,7 @@ describe("one failure path", () => {
       t.close()
     })
 
-    it("fails when each new socket says hello and then dies: one limit, from the first that opened", async () => {
+    it("fails when each new socket says hello and then dies: one limit for all of them", async () => {
       const { t, a, sockets, elapsed } = await dropped(150, (f) => {
         f.onSend = (x) => void (x.t === "hello" ? queueMicrotask(() => f.hello()) : setTimeout(() => f.drop(1006), 20))
       })
@@ -503,8 +503,8 @@ describe("one failure path", () => {
       const attempts: Array<number> = []
       const { t, a, sockets } = await dropped(60, () => {}, { reconnectDelay: (n) => (attempts.push(n), 1) })
       await expect.poll(() => sockets.length).toBe(2)
-      const realNow = Date.now.bind(Date)
-      vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000) // it has been open for a minute
+      const realNow = performance.now.bind(performance)
+      vi.spyOn(performance, "now").mockImplementation(() => realNow() + 60_000) // it has been open for a minute
       expect((await a.failed).message).toMatch(/no answer within 60 ms/)
       expect(sockets[1]!.closed).toBe(true) // a reload gets another socket, not this silent one
       expect(attempts).toEqual([1, 2])

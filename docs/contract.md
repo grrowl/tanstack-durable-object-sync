@@ -14,7 +14,7 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 - **Token**: a subscription's place in a log, `{ logId, seq }`. A subscription with no token has no proven
   rows yet, even if it shows rows from a server render.
 - **Hello**: the first exchange on every socket. The client names its protocol version; the server answers
-  with its version and its log id. Nothing else is sent before it.
+  with its version, its log id, and whether it answers pings. Nothing else is sent before it.
 
 ## Reads
 
@@ -34,8 +34,8 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
    mounted on it have loaded again.
 6. A read the server could not serve has been answered with an error that names the request. An empty
    answer has always meant "no rows match".
-7. A stream that may have lost a frame has been closed. The client has reconnected and resumed, or has
-   ended with an error.
+7. A stream that may have lost a frame has been closed, and so has a socket that stopped answering, where
+   the server answers pings. The client has reconnected and resumed, or has ended with an error.
 
 ## Writes
 
@@ -54,8 +54,9 @@ The ADRs in `docs/adr/` are the history of how we got here. This page is the sou
 
 13. Every socket has begun with a hello. A peer that speaks another version has been refused at once,
     with an error, before any read or write.
-14. An unexpected drop has been retried with backoff while any read or write was pending. A denial from
-    the server, or `close()`, has ended the transport for good. When a transport ended, every pending
+14. An unexpected drop has been retried with backoff, and at once when the browser came back online, while
+    any read or write was pending. A write made with no connection has been sent on the first socket that
+    opened within its time limit. A denial from the server, or `close()`, has ended the transport for good. When a transport ended, every pending
     read and write settled with an error.
 15. A quiet object has run no timers, so it has hibernated.
 

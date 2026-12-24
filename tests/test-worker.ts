@@ -210,9 +210,13 @@ export const testSchema = sync.schema({
  *  (`new WebSocketTransport<TestApi>(...)`, `doCollectionOptions<TestApi, "messages">`). */
 export type TestApi = typeof testSchema
 
+/** How often each `SyncTestDO` was constructed, by its id. */
+export const wakes = new Map<string, number>()
+
 export class SyncTestDO extends SyncDurableObject<unknown, Claims> {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env)
+    wakes.set(ctx.id.toString(), (wakes.get(ctx.id.toString()) ?? 0) + 1)
     ctx.blockConcurrencyWhile(async () => {
       // The author owns table creation; the framework wires sync after (ADR-0007).
       this.sql.exec(`CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, body TEXT)`)

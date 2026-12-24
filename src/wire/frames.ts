@@ -89,8 +89,9 @@ export type ClientFrame =
 
 export type ServerFrame =
   // Answers the client's hello. `logId` names the object's log: made once with
-  // its storage, so another id means another history.
-  | { t: "hello"; v: number; logId: string }
+  // its storage, so another id means another history. `ping` is true when the runtime
+  // answers a text "ping" with "pong" for the object, so a client may send one.
+  | { t: "hello"; v: number; logId: string; ping: boolean }
   // Every row a subscription matches, then a boundary: the client replaces what
   // the subscription held, and its token becomes `seq`.
   | { t: "snap"; sub: string; row: unknown }
