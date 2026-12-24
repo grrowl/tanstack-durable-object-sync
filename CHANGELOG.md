@@ -19,6 +19,19 @@ While pre-1.0, the public API may change between 0.x releases.
   host; a trigger of your own that writes the table it watches now runs itself.
   The second is fixed by a fourth trigger per collection. Rows left behind
   before this release stay until the client takes a fresh snapshot.
+- **The server matched some text differently from the client, so a row could show
+  and then go at its next change, or be missing.** Three cases:
+  - A `_` in a `like` pattern matches an emoji in SQLite and not in the client.
+    Such a pattern is no longer sent to SQLite. An on-demand query loads the rows
+    the rest of its `where` matches and the client filters, for `ilike` too. An
+    eager collection with one in its `where` is refused with `UNSUPPORTED_QUERY`.
+  - A column declared with `COLLATE NOCASE` or `RTRIM` was compared and sorted by
+    that collation. Every column is now compared and sorted by its exact text. An
+    index with another collation no longer serves these queries, so if you have
+    one, add an index with `COLLATE BINARY`.
+  - On a host with its own base class, `like` ignored case unless you set
+    `configure({ caseSensitiveLike: true })`. Without it, a query that uses `like`
+    is now refused with `UNSUPPORTED_QUERY`.
 
 ### Changed
 

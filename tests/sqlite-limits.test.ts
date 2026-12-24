@@ -56,7 +56,7 @@ function unchecked(tbl: string, q: Q): { sql: string; params: Array<unknown> } {
     params.push(...w.params)
   }
   sql += q.orderBy
-    ? ` ORDER BY ${q.orderBy.map((c) => `"${c}" ASC NULLS FIRST`).join(", ")}, "id" COLLATE BINARY ASC`
+    ? ` ORDER BY ${q.orderBy.map((c) => `"${c}" COLLATE BINARY ASC NULLS FIRST`).join(", ")}, "id" COLLATE BINARY ASC`
     : " ORDER BY rowid"
   if (q.limit != null) (sql += " LIMIT ?"), params.push(q.limit)
   else if (q.offset != null) sql += " LIMIT -1"

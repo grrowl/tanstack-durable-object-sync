@@ -103,7 +103,7 @@ export interface SyncableOptions<TUser = unknown> {
    *  Base === DurableObject (preserves SyncDurableObject), false otherwise. */
   autoResponse?: boolean
   /** `PRAGMA case_sensitive_like = ON` — connection-global. Same defaulting rule
-   *  as `autoResponse`. */
+   *  as `autoResponse`. Without it a query that uses `like` is refused. */
   caseSensitiveLike?: boolean
   /** `PRAGMA recursive_triggers = ON` — connection-global. Same defaulting rule
    *  as `autoResponse`. Without it SQLite fires no delete trigger for a row that
@@ -766,6 +766,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
             ? [{ where: andPredicates(req.where, cursor.whereCurrent) }, { where: andPredicates(req.where, cursor.whereFrom), limit }]
             : [{ where: req.where, limit, offset: req.offset }]
         const queries = selects.map((s) => compileSubsetQuery(coll.table, { pk: coll.pk, orderBy, ...s }))
+        if (!this.#caseSensitiveLike && queries.some((q) => q.usesLike)) {
+          throw new UnsupportedPredicateError("'like' needs `configure({ caseSensitiveLike: true })`: LIKE ignores case on this host")
+        }
         this.#refuseUnknownColumns(coll.table, queries.flatMap((q) => q.columns))
         return () => queries.flatMap((q) => Array.from(this.#sql.exec<Row>(q.sql, ...q.params)))
       }

@@ -647,6 +647,7 @@ show. The conventions, what's verified and how, and the full
   Cloudflare's Durable Objects limits page lists it). A longer pattern is refused,
   so a search box that builds `%term%` stops matching at 49 ASCII characters, or
   about 17 CJK characters. The query then fails with `UNSUPPORTED_QUERY`.
+- **A `_` in a `like` or `ilike` pattern** is matched by the client only, because SQLite counts an emoji as one character and JavaScript as two: an on-demand query loads every row the rest of its `where` matches, and an eager collection's own `where` is refused with `UNSUPPORTED_QUERY`.
 - **A column the table does not have:** a `where` or `orderBy` that names a
   column the table does not have is refused with `UNSUPPORTED_QUERY`, and the server logs
   the name. Two names that used to

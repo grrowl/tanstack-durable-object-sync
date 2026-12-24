@@ -1,7 +1,7 @@
 // The one shape of a column reference the server reads (ADR-0013 amendment
-// 2026-11-17, column references). Shared by the compiler, which refuses any
-// other shape, and the on-demand adapter, which does not send an `orderBy` the
-// server would refuse (ADR-0023 amendment 2026-11-17).
+// 2026-11-17, column references), and the one `like` pattern it does not. Shared
+// by the compiler, which refuses the rest, and the on-demand adapter, which does
+// not send what the server would refuse (ADR-0023 amendment 2026-11-17).
 
 /** A name the server can quote as an SQL identifier. */
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -28,4 +28,14 @@ export function columnRefProblem(node: unknown): string | null {
     return `invalid column name: ${typeof name === "string" ? name : typeof name}`
   }
   return null
+}
+
+/** True for a `like` or `ilike` whose pattern holds the `_` wildcard. SQLite
+ *  matches it with one code point and @tanstack/db with one UTF-16 unit, so they
+ *  disagree on a character such as an emoji. Neither has an escape for it. */
+export function isUnderscoreLike(node: unknown): boolean {
+  const f = node as { type?: unknown; name?: unknown; args?: unknown } | null
+  if (f?.type !== "func" || (f.name !== "like" && f.name !== "ilike") || !Array.isArray(f.args)) return false
+  const pattern = (f.args[1] as { value?: unknown } | null | undefined)?.value
+  return typeof pattern === "string" && pattern.includes("_")
 }

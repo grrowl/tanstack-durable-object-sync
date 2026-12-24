@@ -14,8 +14,12 @@
 // the delta path. `like` stays in the floor but is only correct because the DO
 // sets `PRAGMA case_sensitive_like = ON` (SyncDurableObject constructor), which
 // makes SQLite LIKE case-sensitive to match @tanstack/db's case-sensitive `like`.
+// Where a host left the pragma off, `like` is refused (`usesLike` below).
+//
+// Text is compared and sorted as BINARY whatever collation the column declares,
+// because the evaluator knows no other.
 
-import { columnRefProblem, IDENT } from "../wire/column-ref.ts"
+import { columnRefProblem, IDENT, isUnderscoreLike } from "../wire/column-ref.ts"
 
 export class UnsupportedPredicateError extends Error {
   constructor(message: string) {
@@ -169,7 +173,7 @@ function compileIn(col: string, list: Array<unknown>, params: Array<unknown>): C
   const terms: Array<Compiled> = []
   if (texts.length > 0) {
     params.push(JSON.stringify(texts))
-    terms.push({ sql: `(${col} IN (SELECT value FROM json_each(?)) AND ${textGuard})`, height: 4, subquery: true })
+    terms.push({ sql: `(${col} COLLATE BINARY IN (SELECT value FROM json_each(?)) AND ${textGuard})`, height: 4, subquery: true })
   }
   if (ints.length > 0) {
     params.push(JSON.stringify(ints))
@@ -237,8 +241,13 @@ function compileExpr(node: unknown, params: Array<unknown>, names: Set<string>):
       if (utf8Bytes(lit.value) > MAX_LIKE_PATTERN_BYTES) {
         throw new UnsupportedPredicateError(`'like' pattern is over ${MAX_LIKE_PATTERN_BYTES} bytes`)
       }
+      if (isUnderscoreLike(node)) {
+        throw new UnsupportedPredicateError("'like' with the '_' wildcard is not supported for server-side filtering")
+      }
     }
-    return { sql: `${column(args[0], names)} ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
+    // LIKE takes no collation; every other comparison takes the column's own unless told.
+    const col = name === "like" ? column(args[0], names) : `${column(args[0], names)} COLLATE BINARY`
+    return { sql: `${col} ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
   }
   if (name === "and" || name === "or") {
     if (args.length === 0) throw new UnsupportedPredicateError(`'${name}' expects at least one argument`)
@@ -336,7 +345,7 @@ function compileOrderBy(orderBy: unknown, pk: string, names: Set<string>): strin
   }
   const terms = orderBy.map((item) => {
     const { col, desc, nullsLast } = orderByTerm(item, names)
-    return `${col} ${desc ? "DESC" : "ASC"} NULLS ${nullsLast ? "LAST" : "FIRST"}`
+    return `${col} COLLATE BINARY ${desc ? "DESC" : "ASC"} NULLS ${nullsLast ? "LAST" : "FIRST"}`
   })
   // Final tie-break by pk, ascending whatever the order direction: @tanstack/db
   // breaks value ties by row key ascending (db-ivm `compareKeys`), comparing strings with `<`. Forced to BINARY: the pk
@@ -365,11 +374,12 @@ export interface SubsetQuery {
 
 /** Compile a full subset SELECT for a collection table (validated identifier).
  *  `columns` lists every column the `where` and `orderBy` name, for the caller to
- *  check against the table: this module has no handle on SQLite. */
+ *  check against the table: this module has no handle on SQLite. `usesLike` is for
+ *  the caller too, which knows whether LIKE is case-sensitive on its connection. */
 export function compileSubsetQuery(
   tbl: string,
   opts: SubsetQuery,
-): { sql: string; params: Array<unknown>; columns: Array<string> } {
+): { sql: string; params: Array<unknown>; columns: Array<string>; usesLike: boolean } {
   if (!IDENT.test(tbl)) throw new UnsupportedPredicateError(`invalid table name: ${tbl}`)
   let sql = `SELECT * FROM "${tbl}"`
   const params: Array<unknown> = []
@@ -428,5 +438,6 @@ export function compileSubsetQuery(
   if (params.some(valueTooLarge)) {
     throw new UnsupportedPredicateError(`a bound value is ${MAX_VALUE_BYTES} bytes or more`)
   }
-  return { sql, params, columns: [...names] }
+  // Values are bound and names are checked, so the text can only be the operator.
+  return { sql, params, columns: [...names], usesLike: sql.includes(" LIKE ?") }
 }

@@ -55,8 +55,8 @@ library's dependency graph; you supply `Base`.
     would answer a literal `"ping"` frame from *your host's* client before the
     host sees it.
   - `caseSensitiveLike`: `PRAGMA case_sensitive_like = ON` is connection-wide
-    and changes your host's own `LIKE` queries. (Sync needs it for filtered
-    subscription parity, ADR-0013.)
+    and changes your host's own `LIKE` queries. (Without it a query that uses
+    `like` is refused with `UNSUPPORTED_QUERY`.)
   - `recursiveTriggers`: `PRAGMA recursive_triggers = ON` is connection-wide and
     lets your host's own triggers fire themselves. (Sync needs it to see the row
     `INSERT OR REPLACE` takes away. Leave it off only if no synced table is

@@ -25,7 +25,7 @@ import {
   type CollectionConfig,
 } from "@tanstack/db"
 import { encode as codecEncode } from "../wire/codec.ts"
-import { columnRefProblem } from "../wire/column-ref.ts"
+import { columnRefProblem, isUnderscoreLike } from "../wire/column-ref.ts"
 import type { MutOp, RowOp } from "../wire/frames.ts"
 import type { RowChange, SubHandler, Transport } from "./transport.ts"
 
@@ -103,25 +103,27 @@ function conjuncts(e: unknown): Array<unknown> {
   return f?.type === "func" && f.name === "and" && Array.isArray(f.args) ? f.args.flatMap(conjuncts) : [e]
 }
 
-/** True when `node` holds a column ref the server cannot read (`columnRefProblem`). */
-function holdsUnreadableRef(node: unknown): boolean {
+/** True when `node` holds something the server does not read as the client does:
+ *  a column ref it cannot read (`columnRefProblem`), or a `_` in a `like`. */
+function holdsUnreadable(node: unknown): boolean {
   if (typeof node !== "object" || node === null) return false
+  if (isUnderscoreLike(node)) return true
   const n = node as { type?: unknown; args?: unknown }
   if (n.type === "ref") return columnRefProblem(node) !== null
-  return n.type === "func" && Array.isArray(n.args) && n.args.some(holdsUnreadableRef)
+  return n.type === "func" && Array.isArray(n.args) && n.args.some(holdsUnreadable)
 }
 
 /** A `where` the server can read that every row of `where` matches
- *  (ADR-0023 amendment 2026-11-17). A top-level conjunct that holds a ref the
- *  server cannot read is dropped; any other node that holds one is dropped
+ *  (ADR-0023 amendment 2026-11-17). A top-level conjunct that holds something
+ *  the server cannot read is dropped; any other node that holds one is dropped
  *  whole, as the conjunct it is part of, so nothing is widened inside an `or` or
  *  a `not`. `where` itself when nothing is dropped, `undefined` when nothing is
  *  left. The rebuilt `and` keeps the original node's keys in order, so a request
- *  key matches core's own request for the same conjuncts. Operators off the
+ *  key matches core's own request for the same conjuncts. Other operators off the
  *  floor are not touched: the server still refuses them. */
 function readableWhere(where: unknown): unknown {
-  if (!holdsUnreadableRef(where)) return where
-  const kept = conjuncts(where).filter((c) => !holdsUnreadableRef(c))
+  if (!holdsUnreadable(where)) return where
+  const kept = conjuncts(where).filter((c) => !holdsUnreadable(c))
   if (kept.length <= 1) return kept[0]
   return { ...(where as object), args: kept }
 }
