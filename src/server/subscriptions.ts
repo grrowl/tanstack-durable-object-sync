@@ -145,18 +145,20 @@ export function deletePersistedSub(sql: SqlStorage, socketId: string, subId: str
   sql.exec("DELETE FROM _sync_subs WHERE socket_id = ? AND sub_id = ?", socketId, subId)
 }
 
-/** Forget a closed socket: its subscriptions and its hello. */
+/** Forget a closed socket: its subscriptions and its record. */
 export function deletePersistedSocket(sql: SqlStorage, socketId: string): void {
   sql.exec("DELETE FROM _sync_subs WHERE socket_id = ?", socketId)
   sql.exec("DELETE FROM _sync_sockets WHERE socket_id = ?", socketId)
 }
 
-export function persistHello(sql: SqlStorage, socketId: string): void {
-  sql.exec("INSERT OR IGNORE INTO _sync_sockets(socket_id) VALUES (?)", socketId)
+/** Record a socket: `null` when it is accepted, its version when it says hello. */
+export function persistSocket(sql: SqlStorage, socketId: string, version: number | null): void {
+  sql.exec("INSERT OR REPLACE INTO _sync_sockets(socket_id, version) VALUES (?, ?)", socketId, version)
 }
 
-export function hasPersistedHello(sql: SqlStorage, socketId: string): boolean {
-  return sql.exec("SELECT 1 FROM _sync_sockets WHERE socket_id = ?", socketId).toArray().length > 0
+/** What `persistSocket` recorded; undefined for a socket with no record. */
+export function persistedVersion(sql: SqlStorage, socketId: string): number | null | undefined {
+  return sql.exec<{ version: number | null }>("SELECT version FROM _sync_sockets WHERE socket_id = ?", socketId).toArray()[0]?.version
 }
 
 export function loadPersistedSubs(sql: SqlStorage, socketId: string): Array<PersistedSub> {

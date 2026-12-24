@@ -65,9 +65,9 @@ import {
   deletePersistedSocket,
   deletePersistedSub,
   encodeWhere,
-  hasPersistedHello,
   loadPersistedSubs,
-  persistHello,
+  persistedVersion,
+  persistSocket,
   persistSub,
   SubscriptionRegistry,
   sweepOrphanSockets,
@@ -313,8 +313,24 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         initSchema(this.#sql)
         ensureTriggers(this.#sql, compiled.collections.values())
         this.#compiled = compiled
+        this.#closeStrangers()
         this.#restoreSubs()
         this.#reconcileSubs()
+      }
+
+      /** Close every socket this storage has no agreement with, before anything is
+       *  served on it. Sockets stay open across a deploy and a `deleteAll()`, so one
+       *  can wake with an older release at the other end, or with a client that
+       *  knows another log. The code is an ordinary one: a client reconnects and
+       *  says hello, where it learns the version and the log id of now. */
+      #closeStrangers(): void {
+        for (const ws of this.#liveWs) {
+          const sid = this.#socketIdFor(ws)
+          const version = sid && persistedVersion(this.#sql, sid)
+          // null: woken between accept and hello, which is still to come.
+          if (version === PROTOCOL_VERSION || version === null) continue
+          this.#closeSocket(ws, 1012, "reconnect")
+        }
       }
 
       /** Re-associate durable `_sync_subs` rows with the sockets that survived
@@ -343,7 +359,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         const columns = new Map<string, ReadonlySet<string>>() // read once per table, for this restore only
         for (const ws of this.#liveWs) {
           const sid = this.#socketIdFor(ws)
-          if (!sid) continue // legacy pre-0.6 socket: nothing was persisted
+          if (!sid) continue
           for (const row of loadPersistedSubs(this.#sql, sid)) {
             try {
               const coll = this.#registry.collections.get(row.collection)
@@ -489,8 +505,10 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         // independent discriminators that keep host and sync sockets apart.
         // The second tag is this socket's durable id (ADR-0019): tags survive
         // hibernation, so a wake can find the socket's `_sync_subs` rows.
-        this.ctx.acceptWebSocket(server, [SYNC_TAG, SOCKET_ID_TAG_PREFIX + crypto.randomUUID()])
+        const sid = crypto.randomUUID()
+        this.ctx.acceptWebSocket(server, [SYNC_TAG, SOCKET_ID_TAG_PREFIX + sid])
         this.#liveWs.add(server)
+        if (this.#compiled) persistSocket(this.#sql, sid, null)
 
         return new Response(null, { status: 101, webSocket: client })
       }
@@ -501,10 +519,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       }
 
       /** The socket's durable id (ADR-0019), read back from its accept-time
-       *  tag. Undefined for a legacy socket accepted by a pre-0.6 build that
-       *  survived an in-place upgrade wake — such a socket's subscriptions
-       *  were never persisted, so it degrades to pre-fix behavior (dead until
-       *  reconnect) rather than failing. */
+       *  tag. Undefined for a socket accepted by a build before 0.6. */
       #socketIdFor(ws: WebSocket): string | undefined {
         for (const tag of this.ctx.getTags(ws)) {
           if (tag.startsWith(SOCKET_ID_TAG_PREFIX)) return tag.slice(SOCKET_ID_TAG_PREFIX.length)
@@ -621,7 +636,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       #saidHello(ws: WebSocket): boolean {
         if (this.#greeted.has(ws)) return true
         const sid = this.#socketIdFor(ws)
-        if (!sid || !this.#compiled || !hasPersistedHello(this.#sql, sid)) return false
+        if (!sid || !this.#compiled || persistedVersion(this.#sql, sid) !== PROTOCOL_VERSION) return false
         this.#greeted.add(ws)
         return true
       }
@@ -636,7 +651,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         }
         void this.#registry // throws when `registerSync` has not run: there is no log to name
         const sid = this.#socketIdFor(ws)
-        if (sid) persistHello(this.#sql, sid)
+        if (sid) persistSocket(this.#sql, sid, PROTOCOL_VERSION)
         this.#greeted.add(ws)
         this.#send(ws, { t: "hello", v: PROTOCOL_VERSION, logId: logId(this.#sql) })
       }

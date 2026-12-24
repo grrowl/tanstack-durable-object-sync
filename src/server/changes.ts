@@ -59,9 +59,9 @@ export function initSchema(sql: SqlStorage): void {
   // eviction while the in-memory registry does not; these rows let the wake
   // restore re-associate subscriptions with surviving sockets. SQL lives in
   // subscriptions.ts.
-  // `_sync_sockets` holds one row per live socket that has said hello, for the
-  // same reason.
-  sql.exec(`CREATE TABLE IF NOT EXISTS _sync_sockets (socket_id TEXT PRIMARY KEY)`)
+  // `_sync_sockets` holds one row per live socket, for the same reason: the
+  // protocol version its hello agreed on, NULL until then.
+  sql.exec(`CREATE TABLE IF NOT EXISTS _sync_sockets (socket_id TEXT PRIMARY KEY, version INTEGER)`)
   sql.exec(`CREATE TABLE IF NOT EXISTS _sync_subs (
               socket_id  TEXT NOT NULL,
               sub_id     TEXT NOT NULL,

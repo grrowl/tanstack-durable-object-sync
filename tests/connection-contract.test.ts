@@ -233,6 +233,60 @@ describe("hello", () => {
     await expect.poll(hellos).toBe(0) // and it is forgotten with the socket
   })
 
+  it("a wake closes a socket of an older release before it serves it, and that client then learns why", async () => {
+    // Hibernation keeps sockets open across a deploy, so a 0.8 socket can wake this
+    // release with stored subscriptions. It may only ever read, so its first frame
+    // may never come. The close is an ordinary one: its client reconnects, speaks
+    // its own protocol, and gets the terminal code.
+    const room = `hello-older-${crypto.randomUUID()}`
+    const old = await openWs(room)
+    send(old, { t: "sub", subId: "s", collection: "messages" })
+    await until(old, (f) => f.t === "snap-end")
+    const served: Array<string> = []
+    old.addEventListener("message", (e) => served.push(codec.decode(e.data as ArrayBuffer).t))
+    const code = closeCode(old)
+    // What an older release left behind. Restoring the subscription whose collection
+    // is gone would send a frame that client does not know.
+    await exec(
+      room,
+      "INSERT INTO _sync_subs(socket_id, sub_id, collection) SELECT socket_id, 'g', 'gone' FROM _sync_sockets",
+      "DELETE FROM _sync_sockets",
+    )
+    await evictDurableObject(stubFor(room))
+    await runInDurableObject(stubFor(room), (i) => {
+      ;(i as unknown as { runSyncedWrite(fn: (sql: SqlStorage) => void): void }).runSyncedWrite((sql) => {
+        sql.exec("INSERT INTO messages(id, body) VALUES ('a', 'x')")
+      })
+    })
+    expect(await code).toBe(1012)
+    expect(served).toEqual([])
+
+    const again = await upgrade(room)
+    again.accept()
+    const refused = closeCode(again)
+    send(again, { t: "sub", subId: "s", collection: "messages" })
+    expect(await refused).toBe(CLOSE_PROTOCOL)
+  })
+
+  it("a wake closes a socket that agreed on another version", async () => {
+    const room = `hello-version-${crypto.randomUUID()}`
+    const code = closeCode(await openWs(room))
+    await exec(room, `UPDATE _sync_sockets SET version = ${PROTOCOL_VERSION + 1}`)
+    await evictDurableObject(stubFor(room))
+    await exec(room)
+    expect(await code).toBe(1012)
+  })
+
+  it("a wake between accept and hello keeps the socket", async () => {
+    const room = `hello-early-wake-${crypto.randomUUID()}`
+    const ws = await upgrade(room)
+    await evictDurableObject(stubFor(room))
+    await sayHello(ws)
+    send(ws, mut("w"))
+    expect((await until(ws, (f) => f.t !== "d")).at(-1)).toMatchObject({ t: "committed" })
+    ws.close()
+  })
+
   it("the log id is made once per storage: the same after a wake, another for another object", async () => {
     const id = async (room: string): Promise<string> => sayHello(await upgrade(room))
     const room = `log-${crypto.randomUUID()}`
@@ -541,6 +595,22 @@ describe("a write is sent again only to the log it was first sent to", () => {
     await runInDurableObject(stubFor(room), (_i, s) => {
       expect(s.storage.sql.exec("SELECT id FROM messages ORDER BY id").toArray()).toEqual([{ id: "n1" }, { id: "n2" }])
     })
+    t.close()
+  })
+})
+
+describe("storage deleted under a live socket", () => {
+  it("the client is made to reconnect, and gets the new object's rows", async () => {
+    const room = `log-deleted-${crypto.randomUUID()}`
+    await exec(room, "INSERT INTO messages(id, body) VALUES ('o1', 'x'), ('o2', 'x'), ('o3', 'x')")
+    const t = realTransport(room)
+    const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id }))
+    await c.preload()
+    expect(c.size).toBe(3)
+    await runInDurableObject(stubFor(room), (_i, s) => s.storage.deleteAll())
+    await evictDurableObject(stubFor(room))
+    await exec(room, "INSERT INTO messages(id, body) VALUES ('n1', 'x')")
+    await expect.poll(() => [...c.keys()]).toEqual(["n1"])
     t.close()
   })
 })
