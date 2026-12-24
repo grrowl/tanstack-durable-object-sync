@@ -630,6 +630,89 @@ describe("a write is sent again only to the log it was first sent to", () => {
   })
 })
 
+describe("a write is never sent after its time limit", () => {
+  // A suspended tab or a busy main thread runs its timers late, so a hello can come first.
+  for (const sentBefore of [false, true]) {
+    for (const first of ["hello", "timer"]) {
+      it(`${sentBefore ? "sent once before" : "never sent"}, the ${first} comes first`, async () => {
+        vi.useFakeTimers()
+        try {
+          const { t, sockets } = fakes({ greet: false, timeoutMs: 1_000, reconnectDelay: () => 900 })
+          const ended: Array<any> = []
+          void caught(t.sendMut(mut("w"))).then((e) => ended.push(e))
+          await vi.advanceTimersByTimeAsync(0)
+          if (sentBefore) sockets[0]!.hello()
+          sockets[0]!.drop(1006)
+          await vi.advanceTimersByTimeAsync(900)
+          const later = t.sendMut(mut("later")) // it has time left, so the same hello sends it
+          if (first === "hello") vi.setSystemTime(Date.now() + 101)
+          else await vi.advanceTimersByTimeAsync(101)
+          sockets[1]!.hello()
+          await vi.advanceTimersByTimeAsync(0)
+
+          expect(sockets[1]!.sent.slice(1)).toEqual([mut("later")])
+          sockets[1]!.frame({ t: "committed", txId: "later" })
+          await later
+          expect(ended).toEqual([expect.any(Error)])
+          expect(ended[0] instanceof ConnectionLostError).toBe(sentBefore)
+          expect(ended[0].message).toMatch(sentBefore ? /outcome unknown$/ : /it was never sent$/)
+          expect(vi.getTimerCount()).toBe(0) // the entry and its timer went together
+          t.close()
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+    }
+  }
+
+  it("a command resumed after its receipt has expired does not run a second time", async () => {
+    const room = `overdue-${crypto.randomUUID()}`
+    await exec(room, "INSERT INTO messages(id, body) VALUES ('old', 'x')")
+    let reconnect!: () => void
+    const online = new Promise<void>((r) => (reconnect = r))
+    let lost = false
+    const t = new WebSocketTransport<TestApi>({
+      url: "unused",
+      reconnectDelay: () => 5,
+      open: async () => {
+        if (lost) await online
+        const ws = await upgrade(room)
+        ws.accept()
+        return {
+          send: (d) => ws.send(d),
+          close: () => ws.close(),
+          addEventListener: (type, l) =>
+            ws.addEventListener(type as "message", (e) => {
+              if (type !== "message" || lost || codec.decode(e.data as ArrayBuffer).t !== "committed") return l(e as never)
+              lost = true // the connection dies with the receipt on its way
+              void runInDurableObject(stubFor(room), (_i, s) => s.getWebSockets().forEach((x) => x.close(1011)))
+            }),
+          removeEventListener: () => {},
+        }
+      },
+    })
+    const cleared = caught(t.call.clearMessages(undefined as never))
+    await expect.poll(() => lost).toBe(true)
+
+    const now = Date.now
+    vi.spyOn(Date, "now").mockImplementation(() => now() + 3 * 3_600_000) // the laptop slept, and no timer ran
+    const other = realTransport(room)
+    const receipts = () => runInDurableObject(stubFor(room), (_i, s) => s.storage.sql.exec("SELECT tx_id FROM _sync_seen_tx").toArray())
+    expect((await receipts()).length).toBe(1)
+    await other.call.echo(1) // another client's write sweeps the expired receipt
+    await expect.poll(async () => (await receipts()).length).toBe(0)
+    await exec(room, "INSERT INTO messages(id, body) VALUES ('n1', 'x'), ('n2', 'x')")
+    reconnect()
+
+    expect(await cleared).toBeInstanceOf(ConnectionLostError)
+    await runInDurableObject(stubFor(room), (_i, s) => {
+      expect(s.storage.sql.exec("SELECT id FROM messages ORDER BY id").toArray()).toEqual([{ id: "n1" }, { id: "n2" }])
+    })
+    other.close()
+    t.close()
+  })
+})
+
 describe("storage deleted under a live socket", () => {
   it("the client is made to reconnect, and gets the new object's rows", async () => {
     const room = `log-deleted-${crypto.randomUUID()}`
