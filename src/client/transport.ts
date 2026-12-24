@@ -190,8 +190,8 @@ export interface TransportOptions {
   /** The time limit in ms for a dial with its hello, a first read, a page and a
    *  write. Each counts from the moment it was asked for, retries included, and
    *  is never restarted. The catch-up after a drop has the same limit, and counts
-   *  only time with a socket open. Default 10 000. Raise it for a large eager
-   *  collection. */
+   *  only time with a socket open, at least a tenth of the limit for each socket.
+   *  Default 10 000. Raise it for a large eager collection. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
    *  jittered-backoff policy (`defaultReconnectDelay`) — the attempt-1 jitter
@@ -603,13 +603,17 @@ export class WebSocketTransport<Api = unknown> {
     }, sub.left ?? this.timeoutMs)
   }
 
-  /** No socket is open, so the time limit of a catch-up stands still. */
+  /** No socket is open, so the time limit of a catch-up stands still. The socket that
+   *  went away costs a tenth of the limit at least, or a server that drops every
+   *  socket at once would keep a stale feed waiting for ever. */
   private pauseCatchUps(): void {
-    for (const sub of this.subs.values()) {
-      if (sub.left === null || sub.timer === null) continue
+    const spent = Math.max(performance.now() - this.wsOpenedAt, this.timeoutMs / 10)
+    for (const [subId, sub] of this.subs) {
+      if (sub.left === null || sub.timer === null || sub.left <= 0) continue
       clearTimeout(sub.timer)
       sub.timer = null
-      sub.left -= performance.now() - this.wsOpenedAt
+      sub.left -= spent
+      if (sub.left <= 0) this.startLimit(subId, sub) // used up: it ends now
     }
   }
 

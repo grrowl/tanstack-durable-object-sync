@@ -438,7 +438,8 @@ a write (`dedupRetentionMs`, one hour by default), because a write that is sent
 again after that runs again.
 
 The same limit bounds the catch-up after a lost connection. It counts only the time
-with a connection open. While there is none, your collections keep their rows and the
+with a connection open, and at least a tenth of the limit for each connection that
+drops before the catch-up is complete. While there is none, your collections keep their rows and the
 transport keeps trying.
 
 **The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`

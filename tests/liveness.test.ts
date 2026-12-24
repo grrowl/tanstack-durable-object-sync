@@ -80,6 +80,29 @@ describe("a catch-up's time limit", () => {
     t.close()
   })
 
+  it("is used up by about ten sockets that say hello and drop at once", async () => {
+    // Each is open for no time at all, so counting only that would retry for ever with no sign.
+    vi.useFakeTimers()
+    const log: Array<string> = []
+    const { t, sockets } = fakes({
+      prepare: (f, n) => {
+        if (n > 1) f.onSend = (x) => queueMicrotask(() => (x.t === "hello" ? f.hello() : f.drop(1011)))
+      },
+    })
+    t.subscribe("s", "messages", handler(log))
+    await vi.advanceTimersByTimeAsync(0)
+    sockets[0]!.frame({ t: "snap-end", sub: "s", seq: "1" })
+    sockets[0]!.drop(1006)
+    await vi.advanceTimersByTimeAsync(5) // a few drops in a row are no reason to give up
+    expect(sockets.length).toBeGreaterThan(3)
+    expect(log).toEqual(["snapshot"])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(log).toEqual(["snapshot", expect.stringMatching(/^ended: .*no answer within 10000 ms/)])
+    expect(sockets.length).toBeGreaterThanOrEqual(10)
+    expect(sockets.length).toBeLessThanOrEqual(13)
+    t.close()
+  })
+
   it("ends every subscription that waited as long, and not the others", async () => {
     const log: Array<string> = []
     const { t, sockets } = fakes({ timeoutMs: 200, reconnectDelay: () => 1 })
