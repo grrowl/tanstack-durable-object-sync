@@ -379,6 +379,6 @@ describe("SsrSnapshotTransport.fetch", () => {
     await expect(silent.fetch({ t: "fetch", fetchId: "f", collection: "messages" })).rejects.toThrow(/no answer within 30 ms/)
     // A page asked for as part of an older request has what is left of its limit.
     const slow = new SsrSnapshotTransport<Api>({ read: () => new Promise(() => {}), timeoutMs: 60_000 })
-    await expect(slow.fetch({ t: "fetch", fetchId: "f", collection: "messages" }, Date.now() - 59_990)).rejects.toThrow(/no answer/)
+    await expect(slow.fetch({ t: "fetch", fetchId: "f", collection: "messages" }, { askedAt: Date.now() - 59_990 })).rejects.toThrow(/no answer/)
   })
 })

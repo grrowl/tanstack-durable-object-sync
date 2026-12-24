@@ -492,8 +492,8 @@ A connection can also die without a close. After 25 seconds with nothing receive
 the client sends a ping, and it reconnects if no answer comes within 10 seconds. The
 runtime answers the ping, so the Durable Object stays asleep.
 
-**One time limit.** `timeoutMs` (default 10 000) is the longest a first read, a
-page of a live query, or a write waits, retries included. It does not restart when
+**One time limit.** `timeoutMs` (default 10 000) is the longest a first read or a
+write waits, retries included. It does not restart when
 rows arrive. If an eager collection is so large that its first snapshot can take
 longer on a slow network, raise the limit or load it with
 `syncMode: "on-demand"`. The whole snapshot of an eager collection is also held in
@@ -504,10 +504,12 @@ background tab or on a sleeping phone, so an error can come later than the limit
 The server remembers each write for `dedupRetentionMs`, one hour by default. "At most
 once" holds for that long, so keep `timeoutMs` well below it.
 
-The same limit bounds the catch-up after a lost connection. It counts only the time
-with a connection open, and at least a tenth of the limit for each connection that
-drops before the catch-up is complete. While there is none, your collections keep their rows and the
-transport keeps trying.
+The same limit bounds the catch-up after a lost connection, and the next rows of a list
+that already shows some, e.g. for "load older". For
+these it counts only the time with a connection open, and at least a tenth of the limit
+for each connection that drops before the answer is complete. While there is none, your
+collections keep their rows and the transport keeps trying. A "load older" made offline
+waits, and loads when the connection is back.
 
 **The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`
 says), or a `reconnectDelay` function that returns `null` ends the transport for
@@ -528,15 +530,18 @@ What your code sees:
 | any other `Error` | A read had no answer in time, or a write was over its limit before there was a connection. The message of such a write ends with "it was never sent", and it did not run. |
 
 A read error reaches you through the collection. If the first load of an eager
-collection fails, `preload()` rejects and its status is `error`. A failed
-on-demand query fails by itself, and the collection stays usable. If a collection
-was already showing rows and its live feed ends with an error, the rows stay and
-`collection.health.hasErrors` is true: show that they may be out of date. On a
-transport that still works, start again with `collection.reload()`, and mount a
-failed live query again. A row the collection cannot accept ends its live feed in
-the same way, e.g. when your `getKey` throws for it. Nothing that arrived together
-with that row is applied. An error thrown by your own `subscribeChanges` callback
-ends the live feed too, because `@tanstack/db` passes it on, so catch errors there.
+collection fails, `preload()` rejects and its status is `error`. A failed on-demand
+query fails by itself, and the collection stays usable. If a collection was already
+showing rows and its live feed ends with an error, the rows stay and
+`collection.health.hasErrors` is true: show that they may be out of date. On a transport
+that still works, start again with `collection.reload()`, and mount a failed live query
+again. If a "load older" fails, show that and offer it again: until the window moves
+again, `@tanstack/db` can leave that list unchanged while its health looks fine.
+`utils.setWindow()` rejects then. `fetchNextPage()` does not, but `pages` has not grown.
+A row the collection cannot accept ends its live feed in the same way, e.g. when your
+`getKey` throws for it. Nothing that arrived together with that row is applied. An error
+thrown by your own `subscribeChanges` callback ends the live feed too, because
+`@tanstack/db` passes it on, so catch errors there.
 
 **Auth tokens.** If your auth is a token and not a cookie, pass your own `open`. It
 runs for every connection, so refresh the token there:

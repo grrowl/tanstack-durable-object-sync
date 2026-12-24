@@ -6,6 +6,7 @@
 // which replaces the rendered rows in one step: updates AND deletes, and never a
 // flash of empty.
 
+import type { Transaction } from "@tanstack/db"
 import { useDbClient, useLiveQuery } from "@tanstack/react-db"
 import { createFileRoute } from "@tanstack/react-router"
 import * as React from "react"
@@ -26,17 +27,23 @@ function LiveQueryPage() {
   const todos = useDbClient().collection(todosCollection)
   const [hydrated, setHydrated] = React.useState(false)
   const [text, setText] = React.useState("")
+  const [error, setError] = React.useState("")
   const { data, isReady, isSyncError } = useLiveQuery({
     query: (q) => q.from({ t: todosCollection }).orderBy(({ t }) => t.id, "asc"),
   })
 
   React.useEffect(() => setHydrated(true), [])
 
+  // Optimistic. If a write fails, the change is taken back, so say why.
+  const save = (tx: Transaction<any>) => {
+    setError("")
+    tx.when("settled").catch((e: Error) => setError(`Could not save: ${e.message}`))
+  }
   const add = () => {
     const t = text.trim()
     if (!t) return
     // Optimistic: appears instantly, confirmed on the single stream.
-    todos.insert({ id: crypto.randomUUID(), text: t, done: 0 })
+    save(todos.insert({ id: crypto.randomUUID(), text: t, done: 0 }))
     setText("")
   }
 
@@ -62,7 +69,7 @@ function LiveQueryPage() {
               <input
                 type="checkbox"
                 checked={!!t.done}
-                onChange={() => todos.update(t.id, (d) => void (d.done = d.done ? 0 : 1))}
+                onChange={() => save(todos.update(t.id, (d) => void (d.done = d.done ? 0 : 1)))}
               />{" "}
               {t.text}
             </label>
@@ -86,6 +93,7 @@ function LiveQueryPage() {
           add
         </button>
       </form>
+      {error && <p role="alert">{error}</p>}
     </main>
   )
 }

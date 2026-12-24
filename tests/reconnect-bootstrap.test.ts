@@ -124,10 +124,10 @@ describe("reconnect before a sub's first snapshot", () => {
 })
 
 describe("a fetch page from an abandoned socket", () => {
-  it("rejects its fetch instead of delivering rows the fresh socket may already have replaced", async () => {
+  it("does not deliver rows the fresh socket may already have replaced: the page is read again", async () => {
     // The fresh socket's catch-up may delete a row the old socket's in-flight page
     // still carries. Installing that page would bring the row back for good,
-    // because no later delta mentions it, so the page ends with an error.
+    // because no later delta mentions it, so only the fresh socket's answer counts.
     const r = room("stale-page")
     const gate: Gate = { hold: false, queue: [] }
     const t = transportFor(r, gate)
@@ -135,17 +135,14 @@ describe("a fetch page from an abandoned socket", () => {
     await new Promise<void>((loaded) => t.subscribe("A", "messages", silent({ onSnapshot: () => loaded() })))
 
     gate.hold = true
-    const settled = t.fetch({ t: "fetch", fetchId: "f-stale", collection: "messages", limit: 10 }).then(
-      () => "resolved",
-      (e: Error) => `rejected: ${e.message}`,
-    )
+    const page = t.fetch({ t: "fetch", fetchId: "f-stale", collection: "messages", limit: 10 })
     await waitFor(() => gate.queue.length >= 1) // the page is held on the old socket
     const held = gate.queue.splice(0)
     gate.hold = false
     await dropSocket(r)
-    await t.connect()
+    await serverExec(r, "DELETE FROM messages WHERE id = ?", "m00")
     held.forEach((deliver) => deliver()) // the old socket's page lands after the switch
-    expect(await settled).toMatch(/^rejected: .*connection lost before the page arrived/)
+    expect((await page).map((m) => (m as { id: string }).id)).toEqual(["m01"])
     t.close()
   })
 })

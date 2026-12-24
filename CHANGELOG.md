@@ -49,8 +49,8 @@ Before 1.0, the public API changed between 0.x releases.
   5 seconds, and the first load of a collection could wait for ever. The limit counts from
   the moment the read or write was asked for, retries included. Raise it for a large
   eager collection, or use `syncMode: "on-demand"`. Reads of a server render have the same
-  limit. The catch-up of a live collection after a drop is the exception: its limit counts
-  only the time with a connection open.
+  limit. The catch-up of a live collection after a drop, and the next rows of a list that
+  already shows some, are the exception: their limit counts only the time with a connection open.
 - **A transport that ended stays ended.** After `close()`, a 4000 to 4999 close or a
   `reconnectDelay` that returned `null`, `connect()` and later reads and writes reject with
   `TransportClosedError`. They used to revive it. A 4000 to 4999 close ends the transport
@@ -72,7 +72,10 @@ Before 1.0, the public API changed between 0.x releases.
   `onSnapEnd`. `onChanges(changes)` replaces `onDelta` and `onUptodate`, and the optional
   `onCommit()` follows it. The new `onError` gets every failure. `onRestart` is gone and
   `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
-  nothing, and `Transport` no longer has `connect()`.
+  nothing, and `Transport` no longer has `connect()`. `fetch(frame, options)` gets a second
+  argument, the exported type `PageOptions`: `askedAt` is when the reader asked, `patient`
+  says that the time limit counts only time with a connection open, and `signal` aborts
+  when nobody reads the page any more. Then end the page at once, with no rows.
 - **An eager collection's `where` is refused if the server would match other rows than the
   client.** This is new for a `like` pattern with a `_`, for a comparison with a `Date`, a
   boolean, `NaN` or bytes, and for an `in` list with bytes. Compare with a string or a number
@@ -153,6 +156,11 @@ Before 1.0, the public API changed between 0.x releases.
 - **A limited on-demand query keeps the right rows after a change.** When a row moved out of
   the window, the query could keep that row and miss the one that took its place. Each
   request with a limit now reads its rows again.
+- **A limited on-demand list comes back right after an outage.** When the list had asked for
+  its next rows and the connection went, that request failed. The list stayed short, or
+  stopped taking changes, until the user loaded older rows. Now the request waits for the
+  connection. It is sent again after the list has caught up on what it missed. It ends when
+  nobody waits for it any more.
 - **A row that moves between two on-demand queries is not seen gone in between.** The changes
   of one broadcast to one collection are applied in one step.
 - **`reload()` no longer brings back a deleted row.** This happened when the row arrived while a
