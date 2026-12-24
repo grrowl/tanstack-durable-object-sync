@@ -62,6 +62,8 @@ export interface PageOptions {
   /** Its reader already shows rows, so its time limit stands still while no socket is
    *  open. Without this the limit is on the clock, as for a first read. */
   patient?: boolean
+  /** Aborted when nobody reads the page any more. It ends at once, with no rows. */
+  signal?: AbortSignal
 }
 
 /** The transport surface `doCollectionOptions` consumes — structural, so the
@@ -692,8 +694,9 @@ export class WebSocketTransport<Api = unknown> {
   ) as CallProxy<Api>
 
   /** One-shot page fetch; resolves with the page's rows. No live subscription. */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, { askedAt = Date.now(), patient }: PageOptions = {}): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, { askedAt = Date.now(), patient, signal }: PageOptions = {}): Promise<Array<unknown>> {
     if (this.ended) throw this.ended
+    if (signal?.aborted) return []
     const id = frame.fetchId
     if (this.pages.has(id)) throw new Error(`fetchId already in flight: ${id}`)
     const encoded = this.codec.encode(frame)
@@ -708,6 +711,7 @@ export class WebSocketTransport<Api = unknown> {
       const wait = askedAt + this.timeoutMs - Date.now()
       const page: Page = { frame: encoded, resolve, reject, timer: null, since: 0, left: patient ? wait : null, expire }
       this.pages.set(id, page)
+      signal?.addEventListener("abort", () => take(this.pages, id)?.resolve([]), { once: true })
       if (!patient) this.startLimit(page, wait)
       if (this.ws) this.sendPage(page)
       else void this.dial()

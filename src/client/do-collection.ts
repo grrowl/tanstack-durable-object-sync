@@ -235,6 +235,8 @@ export function doCollectionOptions(opts: {
          *  error that ended it before that. */
         accepted: Promise<void>
         accept: () => void
+        /** Aborted when it is retired: its pages end with it. */
+        retired: AbortController
         rows: Set<string>
       }
       interface Acquisition {
@@ -242,7 +244,8 @@ export function doCollectionOptions(opts: {
         refs: number
         ready: Promise<void>
         watch: Watch | null
-        released: boolean
+        /** Aborted when its last owner gave it up. */
+        released: AbortController
         /** Whether its page waits for the connection as long as it takes, for a query that
          *  shows rows. Null once it has loaded. */
         patient: boolean | null
@@ -327,6 +330,7 @@ export function doCollectionOptions(opts: {
       const retireWatches = (): void => {
         for (const w of watches) {
           w.accept()
+          w.retired.abort()
           transport.unsubscribe(w.subId)
         }
         watches.clear()
@@ -357,7 +361,7 @@ export function doCollectionOptions(opts: {
         retireWatches()
         const orphans = [...acquisitions.values()]
         acquisitions.clear()
-        for (const a of orphans) a.released = true
+        for (const a of orphans) a.released.abort()
         // A retired watch's snapshot will never arrive: settle every load still
         // waiting on one, or it would stay pending forever. Resolve, not reject —
         // core would report a rejected load as the query's error, and its
@@ -371,6 +375,7 @@ export function doCollectionOptions(opts: {
       }
       const unpin = (w: Watch): void => {
         if (--w.pins > 0 || !watches.delete(w)) return
+        w.retired.abort()
         transport.unsubscribe(w.subId)
         dropHolds(w)
       }
@@ -384,20 +389,21 @@ export function doCollectionOptions(opts: {
         for (const w of watches) if (w.conjunctKeys.every((k) => keys.has(k))) return w
         return null
       }
-      /** One page of rows that `w` keeps live, once the DO has accepted `w`. Installs
-       *  nothing when the load was cancelled or `w` retired meanwhile: nothing would
-       *  keep such rows live, or remove them. The rows win over the held ones: what
+      /** One page of rows that `w` keeps live, once the DO has accepted `w`. It ends
+       *  with nothing installed when `reader` or `w` is gone: nobody waits for the rows,
+       *  and nothing would keep them live, or remove them. The rows win over the held ones: what
        *  was queued for this socket came before the page, and what changes later
        *  comes after it. */
-      const loadPage = async (w: Watch, o: LoadSubsetOptions, cancelled: () => boolean): Promise<void> => {
+      const loadPage = async (w: Watch, o: LoadSubsetOptions, reader?: AbortSignal): Promise<void> => {
         const askedAt = Date.now()
+        const signal = reader ? AbortSignal.any([reader, w.retired.signal]) : w.retired.signal
         await w.accepted
-        if (cancelled() || !watches.has(w)) return
+        if (signal.aborted) return
         const page = await transport.fetch(
           { t: "fetch", fetchId: `${table}#fetch#${++subSeq}`, collection: table, where: o.where, cursor: o.cursor, orderBy: o.orderBy, limit: o.limit },
-          { askedAt, patient: o.subscription && showing.has(o.subscription) },
+          { askedAt, patient: o.subscription && showing.has(o.subscription), signal },
         )
-        if (cancelled() || !watches.has(w)) return
+        if (signal.aborted) return
         await holdRows(page, w)
       }
 
@@ -430,6 +436,7 @@ export function doCollectionOptions(opts: {
           whole: o.limit == null,
           accepted,
           accept,
+          retired: new AbortController(),
           rows: new Set(),
         }
         watches.add(w)
@@ -480,7 +487,7 @@ export function doCollectionOptions(opts: {
         const { whereFrom, whereCurrent } = o.cursor!
         const asked = { where, cursor: { whereFrom, whereCurrent }, orderBy: o.orderBy, limit: o.limit }
         const page = where === o.where && serverCanRead(asked) ? asked : { where }
-        await loadPage(cover, { ...page, subscription: o.subscription }, () => o.signal?.aborted === true)
+        await loadPage(cover, { ...page, subscription: o.subscription }, o.signal)
       }
 
       /** The request as it is sent (ADR-0023 amendment 2026-11-17): one the
@@ -498,8 +505,8 @@ export function doCollectionOptions(opts: {
 
       /** Give up an acquisition: its place in the map and its pin. */
       const release = (acq: Acquisition): void => {
-        if (acq.released) return
-        acq.released = true
+        if (acq.released.signal.aborted) return
+        acq.released.abort()
         if (acquisitions.get(acq.key) === acq) acquisitions.delete(acq.key)
         if (acq.watch) unpin(acq.watch)
       }
@@ -551,7 +558,7 @@ export function doCollectionOptions(opts: {
           release(acq)
           reject(e)
         }
-        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, patient, settle: resolve, fail }
+        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: new AbortController(), patient, settle: resolve, fail }
         ready.then(() => (acq.patient = null), () => {})
         acquisitions.set(key, acq)
         owned.push(acq)
@@ -565,8 +572,8 @@ export function doCollectionOptions(opts: {
           cover.pins++
           acq.watch = cover
           // An acquisition can be shared, so one owner's abort does not cancel it: core
-          // releases an aborted owner, and the last release sets `released`.
-          loadPage(cover, o, () => acq.released).then(resolve, fail)
+          // releases an aborted owner, and the last release aborts `released`.
+          loadPage(cover, o, acq.released.signal).then(resolve, fail)
         } else {
           // Forward orderBy/limit so the snapshot is this request's bounded
           // window (recent N), not the whole where-subset. The watch's
@@ -585,7 +592,7 @@ export function doCollectionOptions(opts: {
         // release, or an object that was never loaded, is a no-op — releasing by
         // an equal object's request key could release another owner's load.
         const acq = outstanding.get(o)?.shift()
-        if (!acq || acq.released || --acq.refs > 0) return
+        if (!acq || acq.released.signal.aborted || --acq.refs > 0) return
         acq.settle() // released before its rows arrived: nothing will settle it now
         release(acq)
       }

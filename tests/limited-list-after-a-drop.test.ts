@@ -318,4 +318,64 @@ describe("against a real object", () => {
       b.t.close()
     })
   })
+
+  describe("a page nobody waits for any more is over", () => {
+    const pages = (b: Board): number => (b.t as unknown as { pages: Map<string, unknown> }).pages.size
+    const move = (list: ReturnType<typeof first>): void =>
+      void Promise.resolve((list as unknown as { utils: { setWindow: (w: { offset: number; limit: number }) => true | Promise<void> } }).utils.setWindow({ offset: 0, limit: 5 })).catch(() => {})
+    /** A list whose next page was lost in a cut. */
+    const waiting = async () => {
+      const b = await board()
+      const list = first(b, 3)
+      await list.preload()
+      await sleep(20) // a click comes after the list has shown
+      b.link.pages = false
+      move(list)
+      await expect.poll(() => b.link.lostPages).toBeGreaterThan(0)
+      await b.cut()
+      expect(pages(b)).toBeGreaterThan(0)
+      return { b, list }
+    }
+
+    it("it does not keep the transport dialling", async () => {
+      const { b, list } = await waiting()
+      await list.cleanup()
+      await b.rows.cleanup()
+      expect(pages(b)).toBe(0)
+      await sleep(50) // a dial that was on its way
+      const { dials } = b.link
+      await sleep(200)
+      expect(b.link.dials).toBe(dials)
+      b.t.close()
+    })
+
+    it("its time limit does not end the connection of a healthy list", async () => {
+      const { b, list } = await waiting()
+      const other = first(b, 2, "07")
+      await list.cleanup()
+      expect(pages(b)).toBe(0)
+      b.restore()
+      await other.preload()
+      const { dials } = b.link
+      await sleep(LIMIT * 1.5)
+      expect(b.link.dials).toBe(dials)
+      await healed(b, other, "08,09")
+      b.t.close()
+    })
+
+    it("a reset ends it too, and the list loads again", async () => {
+      const { b, list } = await waiting()
+      const before = new Set((b.t as unknown as { pages: Map<string, unknown> }).pages.keys())
+      await b.write("DELETE FROM messages WHERE id='m1'")
+      await runInDurableObject(b.stub, (_i, s) => void s.storage.sql.exec("DELETE FROM _sync_changes")) // older than retention
+      b.link.down = false // pages are still lost
+      const lost = b.link.lostPages
+      await expect.poll(() => b.link.lostPages).toBeGreaterThan(lost)
+      expect([...(b.t as unknown as { pages: Map<string, unknown> }).pages.keys()].filter((id) => before.has(id))).toEqual([])
+      await b.cut() // the new loads were lost too, and are sent again
+      b.restore()
+      await expect.poll(() => shown(list), { timeout: 3000 }).toBe("02,03,04,05,06")
+      b.t.close()
+    })
+  })
 })

@@ -475,6 +475,24 @@ describe("one failure path", () => {
     t.close()
   })
 
+  it("a page whose reader is gone ends at once, and touches nothing else", async () => {
+    const { t, sockets } = fakes({ timeoutMs: 80 })
+    t.subscribe("a", "messages", reader().handler)
+    await t.connect()
+    sockets[0]!.frame({ t: "snap-end", sub: "a", seq: "1" })
+    const gone = new AbortController()
+    const read = t.fetch(page("p"), { patient: true, signal: gone.signal })
+    await sleep(0)
+    gone.abort()
+    expect(await read).toEqual([])
+    expect(await t.fetch(page("q"), { signal: gone.signal })).toEqual([])
+    sockets[0]!.frame({ t: "page", fetchId: "p", rows: [{ id: "late" }] })
+    await sleep(160) // twice its limit
+    expect(sockets.length).toBe(1)
+    expect(kinds(sockets[0]!)).toEqual(["hello", "sub:a", "fetch"]) // the second one was never sent
+    t.close()
+  })
+
   it("a page still ends: with a server that never answers it, or drops every socket", async () => {
     for (const drops of [false, true]) {
       const { t, sockets } = fakes({

@@ -156,7 +156,8 @@ Before 1.0, the public API changed between 0.x releases.
 - **A limited on-demand list comes back right after an outage.** When the list had asked for
   its next rows and the connection went, that request failed. The list stayed short, or
   stopped taking changes, until the user loaded older rows. Now the request waits for the
-  connection. It is sent again after the list has caught up on what it missed.
+  connection. It is sent again after the list has caught up on what it missed. It ends when
+  nobody waits for it any more.
 - **A row that moves between two on-demand queries is not seen gone in between.** The changes
   of one broadcast to one collection are applied in one step.
 - **`reload()` no longer brings back a deleted row.** This happened when the row arrived while a
