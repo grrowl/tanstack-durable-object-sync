@@ -611,6 +611,32 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     expect(h.fetches).toHaveLength(2) // the first harness: loaded, so shared
   })
 
+  it("a query shows rows as soon as its first result is complete, also when a change comes right after it", async () => {
+    // A slow machine can have the change ready before any timer runs. A list that was
+    // taken for one without rows then gave up on its next rows in an outage, for good.
+    const h = harness([{ id: "a", body: "x" }])
+    const subscription = {}
+    const x = { where: eqBody("x"), subscription }
+    let next: true | Promise<void> = true
+    setTimeout(() => (next = h.res.loadSubset({ ...x, limit: 3 }))) // the first task after the load
+    await h.res.loadSubset({ ...x, limit: 1 })
+    await sleep(5)
+    expect(h.waits).toEqual([true])
+    h.releaseFetch()
+    await next
+  })
+
+  it("a query shows no rows yet while core asks for more of its first result", async () => {
+    const h = harness([{ id: "a", body: "x" }])
+    const x = { where: eqBody("x"), subscription: {} }
+    await h.res.loadSubset({ ...x, limit: 1 })
+    const tie = h.res.loadSubset({ ...x, limit: 2 }) // asked for in the same turn, as core does
+    await sleep(5)
+    expect(h.waits).toEqual([false])
+    h.releaseFetch()
+    await tie
+  })
+
   it("an offset without a cursor is rejected loudly, not answered with the wrong page", async () => {
     const h = harness()
     await expect(h.res.loadSubset({ where: eqBody("x"), limit: 5, offset: 10 })).rejects.toThrow(/offset 10/)

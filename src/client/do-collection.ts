@@ -263,12 +263,22 @@ export function doCollectionOptions(opts: {
       const outstanding = new WeakMap<object, Array<Acquisition>>()
       const holders = new Map<string, Set<Watch>>()
       // The queries that show a result, and how many loads the others wait for. A first
-      // result can take more than one: core asks for the next as soon as one is in.
+      // result can take more than one: core asks for the next in the turn in which one
+      // is in. So a query shows rows when such a turn ends with nothing asked for.
       const showing = new WeakSet<object>()
       const loading = new WeakMap<object, number>()
       const settled = (query: object, ok: boolean): void => {
         loading.set(query, loading.get(query)! - 1)
-        if (ok) setTimeout(() => loading.get(query) === 0 && showing.add(query))
+        if (!ok) return
+        // The turn ends when its microtasks do, and core needs far fewer than these. A
+        // timer can be late: a change that is handled before it would ask for loads, and
+        // they would pass for more of the first result.
+        let microtasks = 100
+        const turn = (): void => {
+          if (--microtasks > 0) queueMicrotask(turn)
+          else if (loading.get(query) === 0) showing.add(query)
+        }
+        turn()
       }
       const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null])
 
