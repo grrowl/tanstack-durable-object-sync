@@ -93,7 +93,8 @@ Before 1.0, the public API changed between 0.x releases.
 - **`readSyncSnapshot` takes a `cursor`** and answers the whole page as of one moment. A render
   used to read such a page in two parts, and a row could move between them.
 - **`ReadRejectedError`**, and the types `ReadErrorCode` and `RowChange`.
-- **`docs/contract.md`**, the list of what this library promises. Each line has a test.
+- **`docs/contract.md`**, the list of what this library promises. Each line has a test. It is
+  in the npm package too.
 
 ### Fixed
 

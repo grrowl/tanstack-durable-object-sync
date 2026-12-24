@@ -3,7 +3,7 @@
 //
 //   node scripts/pack-smoke.mjs [--db <spec>] [--keep]
 //
-// Builds and packs the package, checks the tarball ships everything its
+// Packs the package, which builds it, checks the tarball ships everything its
 // manifest and source maps reference, then installs the tarball beside
 // @tanstack/db (default: the locked version) into a fresh consumer
 // (scripts/pack-smoke/) and:
@@ -57,8 +57,9 @@ const KNOWN_UPSTREAM = [
 
 const work = mkdtempSync(join(tmpdir(), "tddc-pack-smoke-"))
 try {
-  step("build", () => run("npm", ["run", "build"], root))
-  run("npm", ["pack", "--pack-destination", work], root)
+  // As on a clean checkout: packing builds by itself.
+  rmSync(join(root, "dist"), { recursive: true, force: true })
+  step("pack", () => run("npm", ["pack", "--pack-destination", work], root))
   const tarball = join(work, readdirSync(work).find((f) => f.endsWith(".tgz")))
   const pkgDir = join(work, "package")
   run("tar", ["xzf", tarball, "-C", work], work)
