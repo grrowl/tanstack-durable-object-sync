@@ -314,9 +314,8 @@ once `open()` resolves), but a handshake that never resolves then leaks.
 ### 4. SSR (experimental)
 
 Built on TanStack DB's SSR support (`DbClient` `dehydrate()`/`hydrate()` and
-the `exportSyncMeta`/`importSyncMeta`/`mergeSyncMeta` sync hooks, shipped in
-`@tanstack/db` 0.8.0). Why/how trade-offs
-live in [ADR-0011](./docs/adr/0011-ssr-dehydrate-hydrate.md).
+the `exportSyncMeta`/`importSyncMeta`/`mergeSyncMeta` sync hooks). Why/how
+trade-offs live in [ADR-0011](./docs/adr/0011-ssr-dehydrate-hydrate.md).
 
 On the worker, render through a **per-request** `DbClient` backed by snapshot
 reads (one per subscription, one or two per fetch) — no WebSocket from the
@@ -367,15 +366,13 @@ statement over a SQLite limit) fails the render, where the socket answers it
 with no rows and the browser's query does not fail (ADR-0011).
 
 > [!WARNING]
-> On `@tanstack/db` 0.9 and later, a limited on-demand query ordered by text
-> with the default sort (this includes `orderBy(id)`: the primary key is TEXT)
-> makes `@tanstack/db` ask for **every matching row** after the first page. In a
+> A limited on-demand query ordered by text with the default sort (this
+> includes `orderBy(id)`: the primary key is TEXT) makes `@tanstack/db` ask for **every matching row** after the first page. In a
 > render those rows are read, held and dehydrated into the HTML. Top 10 of
 > 100 000 matching rows read 100 010 rows and dehydrated 100 000. With
 > `stringSort: "lexical"` (see the note on text ordering below) the same render
 > read 11 rows and dehydrated 10, with or without an index. Lexical order does
-> not help in two other cases. On the same versions, when the first page ends
-> on a NULL in the order column, for any type and any sort, `@tanstack/db` also
+> not help in two other cases. When the first page ends on a NULL in the order column, for any type and any sort, `@tanstack/db` also
 > asks for every matching row; NULLs sort first by default in both directions, so
 > `orderBy(dueDate).limit(10)` over ten or more NULL `dueDate` rows reads them
 > all. And the rows that tie with the last row of the page are read whole.
@@ -424,12 +421,11 @@ browser-verified.
 > because SQLite in a Durable Object has no locale collation, while
 > `@tanstack/db` sorts strings by locale unless you say otherwise. The first
 > window the server returns can then differ from the one the client would pick
-> (by bytes `Banana` comes before `apple`). The client either loads the whole
-> matching subset to correct the window, or keeps the wrong one, depending on
-> its `@tanstack/db` version. Ask for lexical order on such a query and the two
-> sides use the same order, so only the window is loaded (plus any rows that tie
-> with its last row, and everything when that row's value is NULL; see the SSR
-> section):
+> (by bytes `Banana` comes before `apple`). The client then loads the whole
+> matching subset to correct the window. Ask for lexical order on such a query
+> and the two sides use the same order, so only the window is loaded (plus any
+> rows that tie with its last row, and everything when that row's value is NULL;
+> see the SSR section):
 >
 > ```ts
 > q.from({ m: messages }).orderBy(({ m }) => m.author, { direction: "asc", stringSort: "lexical" }).limit(20)
@@ -445,10 +441,8 @@ browser-verified.
 > itself. The query is right, on the socket and in a server render, but its
 > `limit` saves nothing, and a `where` with nothing else in it loads the whole
 > collection. This happens for a nested field such as `m.title.length`, in an
-> `orderBy` or a `where`, on every `@tanstack/db` version, and on 0.8.x for an
-> `orderBy` on a subquery's field, or one with clauses on two collections of a
-> join. Two costs follow. A server render ships every one of those rows in the
-> page. And when the whole collection was loaded this way, it stays loaded and
+> `orderBy` or a `where`. Two costs follow. A server render ships every one of
+> those rows in the page. And when the whole collection was loaded this way, it stays loaded and
 > live for as long as any other query on that collection is mounted, because
 > that one subscription now covers them all. See ADR-0023.
 
@@ -556,13 +550,6 @@ show. The conventions, what's verified and how, and the full
   queries. An eager collection's own `where` on a nested field is still refused
   and the collection stays empty. A frame built by hand that sends one to the
   server is refused.
-- **One 0.8.x subquery orders by the wrong column.** On `@tanstack/db` 0.8.x, a
-  limited query over a subquery whose alias equals the inner alias, ordered by a
-  field the inner `select` renamed to the name of another column
-  (`select(({ f }) => ({ id: f.id, name: f.id }))`, then `orderBy(f.name)`), is
-  sent ordered by the table's own `name` column. The first window can be wrong,
-  with no error. Use another alias for the outer query. 0.9 and later are not
-  affected.
 
 ---
 

@@ -1,6 +1,6 @@
 # 0022 — `@tanstack/db` version support: an uncapped floor, tested at both ends
 
-**Status:** Accepted. **Supersedes in part** [ADR-0011](./0011-ssr-dehydrate-hydrate.md)
+**Status:** Superseded by [ADR-0030](./0030-db-1x-only.md). **Supersedes in part** [ADR-0011](./0011-ssr-dehydrate-hydrate.md)
 D5's peer-range statement: the floor moves from 0.8.5 to **0.8.6**, and the
 rationale for the range now lives here. The rest of D5 (the
 `withCollectionConfigFactory` marker, no `Symbol.for` self-branding, released

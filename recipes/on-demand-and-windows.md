@@ -90,10 +90,10 @@ its filter. The client applies ordering and limits over the rows it has loaded.
 - A released query's rows leave the collection unless another loaded query still
   holds them. A query is released after it unmounts and its `gcTime` passes. A row
   with a pending optimistic write stays visible until the write settles.
-- With `@tanstack/db` 0.9, the first time a row in a window is deleted or moves
+- The first time a row in a window is deleted or moves
   in the order (for example a vote that bumps `updated_at`), the query loads every
   row that matches its filter once, then pages from local rows. A query whose order
-  0.9 can't express as a cursor, such as a string order with the default locale
+  `@tanstack/db` can't express as a cursor, such as a string order with the default locale
   comparison, does the same when it first loads. This is upstream behaviour, and
   the Durable Object answers the request in full.
 - Eager mode with a static `where` also filters, but it loads every matching row
