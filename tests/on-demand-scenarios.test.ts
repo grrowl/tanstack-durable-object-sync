@@ -323,3 +323,71 @@ describe("a mounted top two keeps the object's first two", () => {
     }
   }
 })
+
+// WHY: one write can move a row from one mounted query to another. The two
+// subscriptions each hear half of it, in one broadcast. Applied one after the other,
+// a query over both would see the row gone, and then back.
+describe("the changes of one broadcast to one collection are one commit", () => {
+  const two = async (r: string, t: WebSocketTransport<TestApi>) => {
+    const source = onDemand(t)
+    const child = (body: string) => createLiveQueryCollection((q) => q.from({ m: source }).where(({ m }) => eq(m.body, body)))
+    const [a, b] = [child("a"), child("b")]
+    await a.preload() // one after the other, so the subscriptions are in this order
+    await b.preload()
+    const both = createLiveQueryCollection((q) => q.unionAll({ a, b }))
+    const sizes: Array<number> = []
+    both.subscribeChanges(() => void sizes.push(both.size), { includeInitialState: true })
+    await both.preload()
+    sizes.length = 0
+    return { a, b, both, sizes }
+  }
+
+  for (const [from, to] of [["a", "b"], ["b", "a"]] as const) {
+    it(`a row that moves from '${from}' to '${to}' is never missing from a query over both`, async () => {
+      const r = room("move")
+      await seed(r, [from])
+      const t = transportFor(r)
+      const { a, b, both, sizes } = await two(r, t)
+      await serverExec(r, "UPDATE messages SET body=?", to)
+      await waitFor(() => (to === "a" ? a : b).size === 1)
+      await sleep(80)
+      expect([a.size, b.size, both.size]).toEqual(to === "a" ? [1, 0, 1] : [0, 1, 1])
+      expect(sizes.filter((n) => n !== 1)).toEqual([])
+      t.close()
+    })
+  }
+
+  it("a catch-up is applied when it is complete, and waits for no other subscription's", async () => {
+    const r = room("independent")
+    await seed(r, ["a", "b"])
+    const gate: Gate = { hold: false, queue: [] }
+    const t = transportFor(r, { gate })
+    const { a, b } = await two(r, t)
+    // The next socket brings the hello and the first catch-up, and no more.
+    const open = (t as unknown as { open: () => Promise<WebSocketLike> }).open
+    Object.assign(t, {
+      open: async () => {
+        const ws = await open()
+        let ended = false
+        return {
+          ...ws,
+          addEventListener: (type: string, fn: (ev: { data?: unknown }) => void) =>
+            ws.addEventListener(type, (ev) => {
+              if (type !== "message") return fn(ev)
+              if (ended) return
+              ended = codec.decode(ev.data as ArrayBuffer).t === "uptodate"
+              fn(ev)
+            }),
+        }
+      },
+    })
+    gate.hold = true
+    await runInDurableObject(stubFor(r), (_i, s) => s.storage.sql.exec("DELETE FROM messages").toArray())
+    gate.hold = false
+    await dropSocket(r)
+    await waitFor(() => a.size === 0)
+    await sleep(30)
+    expect(b.size).toBe(1)
+    t.close()
+  })
+})

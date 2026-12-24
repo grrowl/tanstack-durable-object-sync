@@ -32,7 +32,8 @@ While pre-1.0, the public API may change between 0.x releases.
   the `since` argument of `subscribe()`. To wait for a write, await the write.
 - **BREAKING for a custom `SubHandler`:** it gets whole answers. `onSnapshot(rows)`
   replaces `onSnap` and `onSnapEnd`, and `onChanges(changes)` replaces `onDelta`
-  and `onUptodate`. `onRestart` is gone, because an answer that a drop cut short is
+  and `onUptodate`. The new optional `onCommit()` follows once every subscription
+  has had its changes of one broadcast. `onRestart` is gone, because an answer that a drop cut short is
   never delivered. `onReset` is optional. A handler that throws ends its
   subscription with that error.
 - **BREAKING (raw clients only):** a `sub` frame carries `token: { logId, seq }`
@@ -193,6 +194,8 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A row that moves between two on-demand queries is not seen gone in between.**
+  The changes of one broadcast to one collection are now applied in one step.
 - **A server render does not use a read whose query was released.** The answer of
   such a read could put a row that was deleted in the meantime into the next query.
 - **A server-rendered page can no longer leave out or keep rows for good.** A

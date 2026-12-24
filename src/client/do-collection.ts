@@ -27,7 +27,7 @@ import {
 import { encode as codecEncode } from "../wire/codec.ts"
 import { columnRefProblem } from "../wire/column-ref.ts"
 import type { MutOp, RowOp } from "../wire/frames.ts"
-import type { SubHandler, Transport } from "./transport.ts"
+import type { RowChange, SubHandler, Transport } from "./transport.ts"
 
 let subSeq = 0
 
@@ -297,6 +297,25 @@ export function doCollectionOptions(opts: {
         const gone = [...w.rows].filter((key) => unhold(key, w))
         if (gone.length > 0) transact(() => gone.forEach((key) => write({ type: "delete", key })))
       }
+      // The changes of one broadcast, from every watch that heard it. One commit, so
+      // a row that moves from one watch to another is never seen gone.
+      let staged: Array<[Watch, Array<RowChange>]> = []
+      const applyStaged = (): void => {
+        if (staged.length === 0) return
+        const all = staged
+        staged = []
+        transact(() => {
+          for (const [w, changes] of all) {
+            if (!watches.has(w)) continue // released since
+            for (const { op, key, cols } of changes) {
+              if (op !== "delete") {
+                upsert(cols)
+                hold(key as string, w)
+              } else if (unhold(key as string, w)) write({ type: "delete", key: key as string })
+            }
+          }
+        })
+      }
       const retireWatches = (): void => {
         for (const w of watches) {
           w.accept()
@@ -420,16 +439,8 @@ export function doCollectionOptions(opts: {
             w.accept()
             afterApplied(receipt, onReady, onFail)
           },
-          onChanges: (changes) => {
-            transact(() => {
-              for (const { op, key, cols } of changes) {
-                if (op !== "delete") {
-                  upsert(cols)
-                  hold(key as string, w)
-                } else if (unhold(key as string, w)) write({ type: "delete", key: key as string })
-              }
-            })
-          },
+          onChanges: (changes) => void staged.push([w, changes]),
+          onCommit: applyStaged,
           onReset: reloadAll,
           onError: (e) => {
             if (w.bootstrapped) return failRun(e)

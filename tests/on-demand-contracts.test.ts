@@ -912,6 +912,7 @@ describe("codex third review: pinned fixes", () => {
     const x = eqBody("x")
     await h.res.loadSubset({ where: x })
     h.handlers.get(h.subs[0]!)!.onChanges([{ op: "insert", key: "shared", cols: { id: "shared" } }])
+    h.handlers.get(h.subs[0]!)!.onCommit!()
     const y = h.res.loadSubset({ where: eqBody("y") })
     const second = h.handlers.get(h.subs[1]!)!
     second.onError(new Error("timed out"))

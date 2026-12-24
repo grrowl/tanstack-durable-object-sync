@@ -262,6 +262,7 @@ describe("on-demand loadSubset (M12) — cursor load-more (scroll-back)", () => 
     await res.loadSubset({ where: whereEq("room", "r1"), orderBy: cursorOrderBy, limit: 5, cursor })
 
     liveHandler!.onChanges([{ op: "delete", key: "m81" }]) // concurrent delete arrives next
+    liveHandler!.onCommit!()
 
     expect(rows.has("m81")).toBe(false) // m81 must stay deleted, not be resurrected
   })

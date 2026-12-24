@@ -44,6 +44,9 @@ export interface SubHandler {
   onSnapshot(rows: Array<unknown>): void
   /** The rows that changed since. */
   onChanges(changes: Array<RowChange>): void
+  /** Every subscription has had its changes of this broadcast, or this one all of its
+   *  catch-up. A handler that shares rows with others applies them here, together. */
+  onCommit?(): void
   /** The server cannot prove what this subscription holds; a snapshot follows. */
   onReset?(): void
   /** The subscription has ended: the server refused it, it had no answer in
@@ -704,20 +707,25 @@ export class WebSocketTransport<Api = unknown> {
         if (!sub) return
         const { rows } = sub
         sub.rows = []
-        return this.apply(frame.sub, sub, frame.seq, () => sub.handler.onSnapshot(rows))
+        return this.deliver(frame.sub, sub, () => sub.handler.onSnapshot(rows), frame.seq)
       }
       case "d":
         this.subs.get(frame.sub)?.changes.push(frame)
         return
-      case "uptodate":
+      case "uptodate": {
         if (frame.sub) this.answered(frame.sub)
+        const due = (subId: string, sub: Subscription): boolean => sub.live && (!frame.sub || frame.sub === subId)
         for (const [subId, sub] of this.subs) {
-          if (!sub.live || (frame.sub && frame.sub !== subId)) continue
+          if (!due(subId, sub)) continue
           const { changes } = sub
           sub.changes = []
-          this.apply(subId, sub, frame.seq, () => changes.length > 0 && sub.handler.onChanges(changes))
+          if (changes.length > 0) this.deliver(subId, sub, () => sub.handler.onChanges(changes))
+        }
+        for (const [subId, sub] of this.subs) {
+          if (due(subId, sub)) this.deliver(subId, sub, () => sub.handler.onCommit?.(), frame.seq)
         }
         return
+      }
       case "committed":
         take(this.writes, frame.txId)?.resolve({ result: frame.result })
         return
@@ -759,13 +767,14 @@ export class WebSocketTransport<Api = unknown> {
     return sub
   }
 
-  /** Deliver what is complete up to `seq`. Only then does the token say so. */
-  private apply(subId: string, sub: Subscription, seq: string, deliver: () => void): void {
+  /** Call a handler. One that throws ends its subscription. With `seq`, what it has
+   *  is then complete up to there, and only then does the token say so. */
+  private deliver(subId: string, sub: Subscription, call: () => void, seq?: string): void {
     try {
-      deliver()
+      call()
     } catch (e) {
       return this.failSub(subId, sub, asError(e))
     }
-    sub.token = { logId: this.logId, seq }
+    if (seq !== undefined) sub.token = { logId: this.logId, seq }
   }
 }
