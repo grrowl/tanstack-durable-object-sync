@@ -77,6 +77,13 @@ export class Broadcaster {
     this.clearTimerIfIdle()
   }
 
+  /** Drop one subscription's queued deltas: it is no longer served. */
+  discardSub(ws: WebSocket, subId: string): void {
+    const m = this.pending.get(ws)
+    for (const [k, d] of m ?? []) if (d.subId === subId) m!.delete(k)
+    this.clearTimerIfIdle()
+  }
+
   discard(ws: WebSocket): void {
     this.pending.delete(ws)
     this.clearTimerIfIdle()

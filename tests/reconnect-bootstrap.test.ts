@@ -137,10 +137,11 @@ describe("an explicit catch-up that drops before its terminal", () => {
     const gate: Gate = { hold: false, queue: [] }
     const t = transportFor(r, gate)
     await seed(r, ["a", "b"])
-    const noop: SubHandler = { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+    const noop: SubHandler = { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
     let aReady!: () => void
     const aLoaded = new Promise<void>((res) => (aReady = res))
-    await t.subscribe("A", "messages", { ...noop, onSnapEnd: () => aReady() })
+    t.subscribe("A", "messages", { ...noop, onSnapEnd: () => aReady() })
+    await t.connect()
     await aLoaded
     const since = t.appliedCursor // S0
 
@@ -149,7 +150,8 @@ describe("an explicit catch-up that drops before its terminal", () => {
 
     const seen: Array<string> = []
     gate.hold = true
-    await t.subscribe("B", "messages", { ...noop, onDelta: (_op, key) => seen.push(key as string) }, undefined, undefined, undefined, since)
+    t.subscribe("B", "messages", { ...noop, onDelta: (_op, key) => seen.push(key as string) }, undefined, undefined, undefined, since)
+    await t.connect()
     await sleep(30)
     gate.queue.length = 0 // B's catch-up is lost in the coming drop
     gate.hold = false
@@ -169,10 +171,11 @@ describe("a fetch page from an abandoned socket", () => {
     const gate: Gate = { hold: false, queue: [] }
     const t = transportFor(r, gate)
     await seed(r, ["a", "b"])
-    const noop: SubHandler = { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+    const noop: SubHandler = { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
     let ready!: () => void
     const loaded = new Promise<void>((res) => (ready = res))
-    await t.subscribe("A", "messages", { ...noop, onSnapEnd: () => ready() })
+    t.subscribe("A", "messages", { ...noop, onSnapEnd: () => ready() })
+    await t.connect()
     await loaded
     expect(BigInt(t.appliedCursor)).toBeGreaterThan(1n)
 
@@ -187,7 +190,7 @@ describe("a fetch page from an abandoned socket", () => {
     const held = gate.queue.splice(0)
     gate.hold = false
     held.forEach((deliver) => deliver()) // the old socket's page lands after the switch
-    expect(await settled).toMatch(/^rejected: .*abandoned socket/)
+    expect(await settled).toMatch(/^rejected: .*connection lost before the page arrived/)
     t.close()
   })
 })

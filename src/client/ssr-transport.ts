@@ -17,8 +17,8 @@
 // hooks offer no per-instance identity — see ADR-0011 "Context").
 
 import { decode, encode } from "../wire/codec.ts"
-import type { ClientFrame } from "../wire/frames.ts"
-import type { SubHandler, Transport } from "./transport.ts"
+import type { ClientFrame, ReadErrorCode } from "../wire/frames.ts"
+import { ReadRejectedError, type SubHandler, type Transport } from "./transport.ts"
 
 /** TanStack's expression IR arrives as class instances (Func/Ref/Value), which
  *  structured clone — and therefore DO RPC — rejects. The wire tagged-value
@@ -39,13 +39,14 @@ export class SsrReadOnlyError extends Error {
   }
 }
 
-/** One snapshot read — rows plus the durable high-water cursor at one position. */
+/** One snapshot read — rows plus the durable high-water cursor at one position, or
+ *  why it could not be served. */
 export type SnapshotRead = (req: {
   collection: string
   where?: unknown
   orderBy?: unknown
   limit?: number
-}) => Promise<{ rows: Array<Record<string, unknown>>; cursor: string }>
+}) => Promise<{ rows: Array<Record<string, unknown>>; cursor: string } | { error: ReadErrorCode }>
 
 export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
   /** phantom — carries `Api` so `doCollectionOptions` infers the collection set
@@ -56,7 +57,8 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
    *  not). Null until the first read. */
   private cursor: bigint | null = null
 
-  constructor(private readonly opts: { read: SnapshotRead }) {}
+  /** `timeoutMs` bounds each read, like the socket's. Default 10 000. */
+  constructor(private readonly opts: { read: SnapshotRead; timeoutMs?: number }) {}
 
   /** Lowest position across this render's reads (stringified bigint). */
   get appliedCursor(): string {
@@ -70,11 +72,7 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
     return this.cursor !== null
   }
 
-  async connect(): Promise<void> {
-    // Nothing to open — but resolving lets on-demand mode markReady as usual.
-  }
-
-  async subscribe(
+  subscribe(
     _subId: string,
     collection: string,
     handler: SubHandler,
@@ -82,16 +80,28 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
     orderBy?: unknown,
     limit?: number,
     _since?: string,
-  ): Promise<void> {
-    const rows = await this.read(collection, where, orderBy, limit)
-    // Key is derived by the adapter via getKey(row); snap keys are advisory.
-    for (const row of rows) handler.onSnap(undefined, row)
-    handler.onSnapEnd()
+  ): void {
+    this.read(Date.now(), collection, where, orderBy, limit)
+      .then((rows) => {
+        // Key is derived by the adapter via getKey(row); snap keys are advisory.
+        for (const row of rows) handler.onSnap(undefined, row)
+        handler.onSnapEnd()
+      })
+      .catch((e) => handler.onError(e))
   }
 
   /** One snapshot read; its position joins the render's MIN cursor. */
-  private async read(collection: string, where: unknown, orderBy: unknown, limit?: number) {
-    const { rows, cursor } = await this.opts.read({ collection, where: plain(where), orderBy: plain(orderBy), limit })
+  private async read(askedAt: number, collection: string, where: unknown, orderBy: unknown, limit?: number) {
+    const { timeoutMs = 10_000 } = this.opts
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const answer = await Promise.race([
+      this.opts.read({ collection, where: plain(where), orderBy: plain(orderBy), limit }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`read of '${collection}' had no answer within ${timeoutMs} ms`)), askedAt + timeoutMs - Date.now())
+      }),
+    ]).finally(() => clearTimeout(timer))
+    if ("error" in answer) throw new ReadRejectedError(answer.error)
+    const { rows, cursor } = answer
     const c = BigInt(cursor)
     this.cursor = this.cursor === null || c < this.cursor ? c : this.cursor
     return rows
@@ -113,16 +123,16 @@ export class SsrSnapshotTransport<Api = unknown> implements Transport<Api> {
    *  no delta stream to slot them into, and both join the MIN cursor, so the
    *  hydration catch-up replays whatever changed between them. A row in both
    *  is written once (installPage). */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>> {
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
     const { collection, where, cursor, orderBy, limit } = frame
-    if (cursor == null) return this.read(collection, where, orderBy, limit)
+    if (cursor == null) return this.read(askedAt, collection, where, orderBy, limit)
     // As the server: without both halves the ties read would be an unbounded scan.
     if (cursor.whereCurrent == null || cursor.whereFrom == null) {
       throw new Error(`fetch on '${collection}' rejected during SSR: malformed cursor`)
     }
     const and = (a: unknown, b: unknown): unknown => (a == null ? b : { type: "func", name: "and", args: [plain(a), plain(b)] })
-    const ties = await this.read(collection, and(where, cursor.whereCurrent), orderBy)
-    const page = await this.read(collection, and(where, cursor.whereFrom), orderBy, limit)
+    const ties = await this.read(askedAt, collection, and(where, cursor.whereCurrent), orderBy)
+    const page = await this.read(askedAt, collection, and(where, cursor.whereFrom), orderBy, limit)
     return [...ties, ...page]
   }
 

@@ -71,10 +71,10 @@ describe("readSyncSnapshot RPC (SSR read path, ADR-0011 D1)", () => {
     expect(rows.map((r) => r.id)).toEqual(["b"])
   })
 
-  it("throws on an unknown collection (fail loud, not empty-success)", async () => {
+  it("answers an unknown collection with its error code (not empty-success)", async () => {
     const room = `snap-unknown-${crypto.randomUUID()}`
     await runInDurableObject(stubFor(room), () => {}) // materialize schema
-    await expect(readSyncSnapshot(room, { collection: "nope" })).rejects.toThrow(/unknown collection/)
+    expect(await readSyncSnapshot(room, { collection: "nope" })).toEqual({ error: "UNKNOWN_COLLECTION" })
   })
 
   it("normalizes BLOB values to Uint8Array — parity with the wire codec (ADR-0017)", async () => {

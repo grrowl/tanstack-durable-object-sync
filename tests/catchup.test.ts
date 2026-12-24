@@ -2,6 +2,7 @@ import { SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: reconnect catch-up is the spike's previously-dead snap-fallback path made
 // live. A `sub` carrying a `since > 0` cursor must return only the changes after
@@ -15,7 +16,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

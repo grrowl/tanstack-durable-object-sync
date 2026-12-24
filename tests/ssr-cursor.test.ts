@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { answersHello } from "./hello.ts"
 
 // WHY (ADR-0011 D3): SSR hydration hands a client rows it did not stream — so
 // the FIRST sub must be able to resume from the dehydrated cursor (server
@@ -30,6 +31,7 @@ function recorder(): Rec {
       onDelta: (op, k, c) => events.push(["d", op, k, c]),
       onUptodate: () => events.push(["uptodate"]),
       onReset: () => events.push(["reset"]),
+      onError: () => {},
     },
   }
 }
@@ -80,7 +82,8 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
 
     const t = makeTransport(room)
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler, undefined, undefined, undefined, cursor)
+    t.subscribe("s1", "messages", handler, undefined, undefined, undefined, cursor)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "uptodate"))
 
     // The hydrated row is NOT re-streamed; only the post-cursor change is.
@@ -117,7 +120,8 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
 
     const t = makeTransport(room)
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler, undefined, undefined, undefined, chunkCursor)
+    t.subscribe("s1", "messages", handler, undefined, undefined, undefined, chunkCursor)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "uptodate"))
 
     // ...but it arrives LATE: live sync has moved on past another write
@@ -167,7 +171,9 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
           for (const l of listeners.get(type) ?? []) l(ev)
         },
         ws: {
-          send: (data) => fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
+          send: (data) => {
+        if (!answersHello(data, fake.emit)) fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
           close: () => {
             fake.closeCalled = true // close event delivery is the TEST's choice
           },
@@ -192,7 +198,8 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
       },
     })
     const { handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     const server = (frame: ServerFrame, fake = fakes.at(-1)!): void =>
       fake.emit("message", { data: codec.encode(frame) })
 
@@ -221,78 +228,64 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
     t.close()
   })
 
-  it("an abandoned socket still settles mutation receipts, fails pages — and never advances the cursor", async () => {
-    // codex finding: a regress-reconnect must not convert a COMMITTED mutation
-    // into a timeout — receipts are not re-covered by any replay. Stream
-    // frames from the stale socket stay dropped (the catch-up re-covers them).
+  it("a regress resends an in-flight write on the fresh socket, and fails an in-flight page", async () => {
+    // The abandoned socket is ignored from then on, so a write whose receipt was
+    // on it must be asked for again: the server's dedup answers it. A page is a
+    // snapshot, not an outcome: the fresh socket's replay may have deleted a row
+    // it carries, so its reader asks again (ADR-0023 D8).
     const codec = createFrameCodec()
-    const fakes: Array<{
-      ws: WebSocketLike
-      sent: Array<ClientFrame>
-      emit: (type: string, ev: { data?: unknown }) => void
-    }> = []
+    const fakes: Array<{ ws: WebSocketLike; sent: Array<ClientFrame>; emit: (type: string, ev: { data?: unknown }) => void }> = []
     const makeFake = () => {
       const listeners = new Map<string, Array<(ev: { data?: unknown }) => void>>()
-      const fake = {
-        sent: [] as Array<ClientFrame>,
-        emit: (type: string, ev: { data?: unknown }) => {
-          for (const l of listeners.get(type) ?? []) l(ev)
-        },
-        ws: {
-          send: (data: string | ArrayBuffer | ArrayBufferView) =>
-            fake.sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
-          close: () => {},
-          addEventListener: (type: string, l: (ev: { data?: unknown }) => void) => {
-            const arr = listeners.get(type) ?? []
-            arr.push(l)
-            listeners.set(type, arr)
-          },
-          removeEventListener: () => {},
-        } as WebSocketLike,
+      const emit = (type: string, ev: { data?: unknown }): void => {
+        for (const l of listeners.get(type) ?? []) l(ev)
       }
-      fakes.push(fake)
-      return fake
+      const sent: Array<ClientFrame> = []
+      const ws: WebSocketLike = {
+        send: (data) => {
+          if (!answersHello(data, emit)) sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+        },
+        close: () => {},
+        addEventListener: (type, l) => void listeners.set(type, [...(listeners.get(type) ?? []), l]),
+        removeEventListener: () => {},
+      }
+      fakes.push({ ws, sent, emit })
+      return ws
     }
-    const t = new WebSocketTransport({ url: "wss://fake", reconnectDelay: 1, open: () => makeFake().ws })
-    const { handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
-    const emit = (frame: ServerFrame, i = fakes.length - 1): void =>
-      fakes[i]!.emit("message", { data: codec.encode(frame) })
+    const t = new WebSocketTransport({ url: "wss://fake", reconnectDelay: 1, open: makeFake })
+    t.subscribe("s1", "messages", recorder().handler)
+    await t.connect()
+    const emit = (frame: ServerFrame, i: number): void => fakes[i]!.emit("message", { data: codec.encode(frame) })
 
-    emit({ t: "snap-end", sub: "s1", seq: "100" })
+    emit({ t: "snap-end", sub: "s1", seq: "100" }, 0)
     const mut = t.sendMut({ t: "mut", txId: "tx-1", collection: "messages", ops: [] })
     const page = t.fetch({ t: "fetch", fetchId: "f-1", collection: "messages" })
-    // Both frames must be ON the old socket before the regress abandons it.
-    await waitFor(() => fakes[0]!.sent.some((f) => f.t === "mut") && fakes[0]!.sent.some((f) => f.t === "fetch"))
+    const failed = expect(page).rejects.toThrow(/connection lost before the page arrived/)
 
     t.seedCursor("50") // regress → the socket that carries tx-1/f-1 is abandoned
-    expect(t.appliedCursor).toBe("50")
-
-    // The stale socket's receipts settle their waiters...
     emit({ t: "committed", txId: "tx-1", seq: "101" }, 0)
-    emit({ t: "page", fetchId: "f-1", rows: [{ id: "x" }], seq: "101" }, 0)
-    await expect(mut).resolves.toEqual({ result: undefined })
-    // A page is a snapshot, not an outcome: the fresh socket's replay may have
-    // deleted a row it carries, so it fails its fetch (ADR-0023 D8).
-    await expect(page).rejects.toThrow(/abandoned socket/)
-    // ...but never the cursor; and its stream frames are dropped outright.
-    expect(t.appliedCursor).toBe("50")
     emit({ t: "uptodate", seq: "102" }, 0)
-    expect(t.appliedCursor).toBe("50")
+    expect(t.appliedCursor).toBe("50") // never the cursor of the new claim
+    await failed
+    await waitFor(() => fakes[1]?.sent.some((f) => f.t === "mut") === true)
+    expect(fakes[1]!.sent.map((f) => f.t)).toEqual(["sub", "mut"])
+    emit({ t: "committed", txId: "tx-1", seq: "103" }, 1)
+    await expect(mut).resolves.toEqual({ result: undefined })
     t.close()
   })
 
   it("unsubscribing while a subscribe's connect is in flight sends no ghost sub", async () => {
-    // codex finding: the suspended subscribe() body would send its `sub` after
-    // the open completes even though the handler is gone — the server persists
-    // a subscription nothing consumes (ADR-0019) until the socket drops.
+    // The server would persist a subscription nothing consumes (ADR-0019).
     const codec = createFrameCodec()
     let openNow!: (ws: WebSocketLike) => void
     const sent: Array<ClientFrame> = []
+    let onMessage!: (ev: { data?: unknown }) => void
     const ws: WebSocketLike = {
-      send: (data) => sent.push(codec.decode(data as ArrayBuffer) as ClientFrame),
+      send: (data) => {
+        if (!answersHello(data, (_type, ev) => onMessage(ev))) sent.push(codec.decode(data as ArrayBuffer) as ClientFrame)
+      },
       close: () => {},
-      addEventListener: () => {},
+      addEventListener: (type, l) => void (type === "message" && (onMessage = l)),
       removeEventListener: () => {},
     }
     const t = new WebSocketTransport({
@@ -301,10 +294,10 @@ describe("transport cursor bootstrap (SSR hydration, ADR-0011 D3)", () => {
       open: () => new Promise<WebSocketLike>((r) => (openNow = r)),
     })
     const { handler } = recorder()
-    const sub = t.subscribe("s1", "messages", handler) // parks on the pending open
+    t.subscribe("s1", "messages", handler) // parks on the pending open
     t.unsubscribe("s1") // no socket yet: nothing to send the unsub on
     openNow(ws)
-    await sub
+    await t.connect()
     expect(sent.filter((f) => f.t === "sub")).toEqual([])
     t.close()
   })
@@ -315,18 +308,17 @@ describe("seedCursor and the server's `since` (ADR-0012 amendment 2026-11-17)", 
   // so any spelling BigInt reads is sent plainly. A cursor past the largest
   // `since` the server accepts would be sent and dropped with no reply, so it
   // is refused like a malformed one.
-  it("subscribe refuses a since that is not in the plain form, at the call", async () => {
-    // The server drops such a `since` with no reply, so a sub sent with one
-    // would wait for ever. Nothing is registered or sent for it.
+  it("subscribe refuses a since that is not in the plain form", async () => {
     const t = makeTransport(`subscribe-form-${crypto.randomUUID()}`)
     for (const since of ["05", " 5", "0x5", "1e3", "-1", "1" + "0".repeat(19), ""]) {
-      const rec = recorder()
-      await expect(t.subscribe(`bad-${since}`, "messages", rec.handler, undefined, undefined, undefined, since)).rejects.toThrow(
-        /since must be a position in plain decimal form/,
+      const refused = new Promise<Error>((onError) =>
+        t.subscribe(`bad-${since}`, "messages", { ...recorder().handler, onError }, undefined, undefined, undefined, since),
       )
+      expect((await refused).message).toMatch(/since must be a position in plain decimal form/)
     }
     const ok = recorder()
-    await t.subscribe("ok", "messages", ok.handler, undefined, undefined, undefined, "0")
+    t.subscribe("ok", "messages", ok.handler, undefined, undefined, undefined, "0")
+    await t.connect()
     await waitFor(() => ok.events.some((e) => e[0] === "snap-end"))
     t.close()
   })

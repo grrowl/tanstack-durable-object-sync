@@ -16,6 +16,7 @@ import { describe, expect, it } from "vitest"
 import { WebSocketTransport, type SubHandler, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 
@@ -30,7 +31,7 @@ async function openWs(path: string, headers: Record<string, string> = {}): Promi
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -200,10 +201,9 @@ describe("auth path: upgrade statuses and application close codes", () => {
       onDelta: () => {},
       onUptodate: () => {},
       onReset: () => {},
+      onError: () => {},
     }
-    // The server closes immediately after accepting, so the sub frame may race
-    // the close — a send on the dead socket rejecting is fine here.
-    await t.subscribe("s1", "messages", handler).catch(() => {})
+    t.subscribe("s1", "messages", handler)
 
     await waitFor(() => closed.length === 1)
     // The app learns WHY (auth), instead of the transport looping forever

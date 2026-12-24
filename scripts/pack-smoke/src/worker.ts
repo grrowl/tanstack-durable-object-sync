@@ -12,7 +12,8 @@ export default {
     const state = await render((req) => session.readSyncSnapshot(req, request))
     // Construct the mixin DO too: registerSync over a plain DurableObject base.
     const mixed = env.MIXED.get(env.MIXED.idFromName("smoke"))
-    const mixedRows = (await mixed.readSyncSnapshot({ collection: "messages" }, request)).rows.length
+    const read = await mixed.readSyncSnapshot({ collection: "messages" }, request)
+    const mixedRows = "rows" in read ? read.rows.length : read.error
     return Response.json({ state, mixedRows, mixinEntriesAgree })
   },
 } satisfies ExportedHandler<Env>

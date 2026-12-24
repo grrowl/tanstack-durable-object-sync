@@ -69,8 +69,9 @@ interface SyncParams {
   write: (message: { type: RowOp; value?: unknown; key?: string }) => void
   commit: (signal?: AbortSignal) => CommitReceipt
   markReady: () => void
-  /** Fails the collection's first load with the cause, so `preload()` rejects
-   *  instead of waiting forever (ADR-0028 D2). It ends the sync run. */
+  /** Ends the sync run with an error. Before the first ready `preload()` rejects
+   *  with it; after, the rows stay and `health.hasErrors` is true. The app
+   *  starts a new run with `reload()`. */
   fail: (error: unknown) => void
   truncate: () => void
 }
@@ -237,19 +238,7 @@ export function doCollectionOptions(opts: {
     const { collection, begin, write, commit, truncate } = params
     const restarted = hasRun
     hasRun = true
-    // The first load fails loud: `preload()` rejects with the cause instead of
-    // waiting forever (ADR-0028 D2). Once this run has been ready there is no
-    // load left to fail: the collection is usable and the transport retries by
-    // itself. `fail` ends the sync run, so reporting a failure then would only
-    // strand it.
-    let ready = false
-    const markReady = (): void => {
-      ready = true
-      params.markReady()
-    }
-    const failLoad = (e: unknown): void => {
-      if (!ready) params.fail(e)
-    }
+    const { markReady } = params
     const consumeHydratedCursor = (): string | null => {
       const hc = hydratedCursor
       hydratedCursor = null
@@ -323,80 +312,6 @@ export function doCollectionOptions(opts: {
       else write({ type: op, value: cols })
     }
 
-    const makeHandler = (
-      onReady: () => void,
-      opts?: { reconcileSnapshots?: boolean; onFail?: (e: unknown) => void },
-    ): SubHandler => {
-      // Where a rejected receipt lands: a subset load rejects ITS promise; the
-      // collection-level default fails readiness loud.
-      const onFail = opts?.onFail ?? failLoad
-      // `reconcileSnapshots` (armed for every EAGER sub, never for on-demand
-      // subset subs — a subset snapshot must not delete other subsets' rows):
-      // a snapshot is authoritative SET semantics over the synced rows —
-      // held keys absent from it were deleted server-side, and snapshots
-      // carry no tombstones (ADR-0011 D4). Track each snapshot's keys and
-      // delete the rest at ITS boundary; no truncate, so a hydrated first
-      // paint never flashes empty. The set is per-snapshot (reset at every
-      // snap-end), and an EMPTY snapshot (zero snap frames — the server
-      // wiped the table) still reconciles everything away at the boundary.
-      let snapKeys: Set<string> | null = null
-      return {
-        onSnap: (_key, row) => {
-          ensureBegin()
-          const key = getKey(row as Record<string, unknown>)
-          if (opts?.reconcileSnapshots) (snapKeys ??= new Set()).add(key)
-          // A held key's snapshot row is an upsert: hydrated rows may have
-          // changed since dehydration, and a differing insert would throw
-          // DuplicateKeySyncError. With the C1′ barrier a snapshot row is
-          // never staler than the held synced row, so the snapshot wins.
-          write(syncedHas(key) ? { type: "update", value: row } : { type: "insert", value: row })
-        },
-        onSnapEnd: () => {
-          if (opts?.reconcileSnapshots) {
-            const seen = snapKeys // null ⇒ empty snapshot ⇒ empty authoritative set
-            snapKeys = null
-            const sd = syncedData()
-            if (!sd) throw new Error("snapshot reconcile requires collection._state.syncedData (incompatible @tanstack/db)")
-            for (const key of sd.keys()) {
-              // ensureBegin only when a delete is actually due — the common
-              // converged/empty case stays boundary-free.
-              if (!seen?.has(key)) {
-                ensureBegin()
-                write({ type: "delete", key })
-              }
-            }
-          }
-          afterApplied(flush(), onReady, onFail)
-        },
-        onDelta: (op, key, cols) => writeDelta(op, key as string, cols),
-        // The transport restarts a sub that never bootstrapped from a fresh
-        // snapshot (a drop before its snap-end). Undo what the partial snapshot
-        // wrote, in the still-open transaction, so a row deleted meanwhile is not
-        // carried over; rows that still exist are re-upserted by the
-        // replacement before the commit (no flash).
-        onRestart: () => {
-          for (const key of snapKeys ?? []) {
-            ensureBegin()
-            write({ type: "delete", key })
-          }
-          snapKeys = null
-        },
-        onUptodate: () => flush(),
-        onReset: () => {
-          flush()
-          begin()
-          truncate()
-          // A reset is also the only terminal signal for a REJECTED sub (the
-          // server sends `reset` with no `snap-end` for an unsupported predicate
-          // or unknown collection). Mark ready here too, or this subset's load
-          // promise — and the live query's preload() — would hang forever. For a
-          // compaction/rotation reset (a valid sub that re-snapshots) this is an
-          // idempotent no-op: onSnapEnd's onReady() has already fired.
-          afterApplied(track(commit()), onReady, onFail)
-        },
-      }
-    }
-
     if (syncMode === "on-demand") {
       // --- Watches, acquisitions and holds (ADR-0023) --------------------------
       // A WATCH is one live server sub: it keeps a predicate (`where`) live, i.e.
@@ -425,10 +340,10 @@ export function doCollectionOptions(opts: {
         bootstrapped: boolean
         /** Opened with no limit: once bootstrapped it holds every row of its `where`. */
         whole: boolean
-        /** Settles true at its first snap-end, false if refused or retired;
-         *  rejects if its subscribe itself fails. */
-        accepted: Promise<boolean>
-        accept: (ok: boolean) => void
+        /** Settles at its first snap-end, or when it is retired; rejects with the
+         *  error that ended it before that. */
+        accepted: Promise<void>
+        accept: () => void
         gen: number
         rows: Set<string>
       }
@@ -441,6 +356,7 @@ export function doCollectionOptions(opts: {
         gen: number
         /** Resolve the load without rows: a truncate or a release overtook it. */
         settle: () => void
+        /** Reject the load and evict it, so fresh demand tries again. */
         fail: (e: unknown) => void
       }
       // Bumped by every truncate: acquisitions and watches from before it no
@@ -450,21 +366,13 @@ export function doCollectionOptions(opts: {
       let alive = true // false after cleanup: late async work installs nothing
       const watches = new Set<Watch>()
       const acquisitions = new Map<string, Acquisition>() // current generation, by request key
-      const acquisitionOf = new WeakMap<object, Acquisition>() // by the options object core loaded
-      const outstanding = new WeakMap<object, number>() // loads not yet released, per options object
+      // Loads not yet released, oldest first, by the options object core loaded
+      // and releases with. One object can load again before it released a load
+      // that failed or was truncated.
+      const outstanding = new WeakMap<object, Array<Acquisition>>()
       const holders = new Map<string, Set<Watch>>()
       const requestKey = (o: LoadSubsetOptions): string => codecEncode([o.where ?? null, o.orderBy ?? null, o.limit ?? null])
 
-      /** Release must never throw (UnloadSubsetFn). A send that throws means
-       *  the socket is closing; the DO drops every sub of a closed socket
-       *  (webSocketClose), so there is nothing to retry. */
-      const unsubscribeQuietly = (subId: string): void => {
-        try {
-          transport.unsubscribe(subId)
-        } catch {
-          /* closing socket */
-        }
-      }
       const hold = (key: string, w: Watch): void => {
         let hs = holders.get(key)
         if (!hs) holders.set(key, (hs = new Set()))
@@ -496,18 +404,38 @@ export function doCollectionOptions(opts: {
         }
         w.rows.clear()
       }
+      const retireWatches = (): void => {
+        for (const w of watches) {
+          w.accept()
+          transport.unsubscribe(w.subId)
+        }
+        watches.clear()
+        holders.clear()
+      }
+      /** End everything this run owns. Never closes the transport: it is the
+       *  caller's and may serve other collections. */
+      const endRun = (settle: (a: Acquisition) => void): void => {
+        alive = false
+        retireWatches()
+        const pending = [...acquisitions.values()]
+        acquisitions.clear()
+        pending.forEach(settle)
+        if (catchupId !== null) transport.unsubscribe(catchupId)
+      }
+      /** A live feed ended with an error, so nothing keeps this collection's
+       *  rows right any more: the run ends, and its pending loads with it. */
+      const failRun = (e: unknown): void => {
+        if (!alive) return
+        endRun((a) => a.fail(e))
+        params.fail(e)
+      }
       /** Truncate the whole collection and start a new generation. Every
        *  current watch is retired at once — unsubscribed, so its trailing frames
        *  find no handler even if core applies the truncate (and replays every
        *  demand with fresh subs) only later, behind a persisting transaction;
        *  and older acquisitions no longer share, cover or install pages. */
       const truncateAll = (): CommitReceipt => {
-        for (const w of watches) {
-          w.accept(false)
-          unsubscribeQuietly(w.subId)
-        }
-        watches.clear()
-        holders.clear()
+        retireWatches()
         const orphans = [...acquisitions.values()]
         acquisitions.clear()
         gen++
@@ -530,7 +458,7 @@ export function doCollectionOptions(opts: {
       }
       const unpin = (w: Watch): void => {
         if (--w.pins > 0 || !watches.delete(w)) return
-        unsubscribeQuietly(w.subId)
+        transport.unsubscribe(w.subId)
         dropHolds(w)
         flush()
       }
@@ -592,22 +520,26 @@ export function doCollectionOptions(opts: {
       // resnapshot is dropped on the floor (no handler), and the subset subs
       // repopulate right after.
       //
-      // markReady gates on the catch-up sub FRAME being sent (not completed):
-      // loadSubset subs only fire after ready, so on the single ordered
-      // socket the catch-up's truncate/deltas always precede subset
-      // snapshots. Ready never waits for data — stale-while-revalidate.
+      // It is registered first, so on every socket its truncate and deltas
+      // precede the subset snapshots. Ready never waits for data or for a socket:
+      // stale-while-revalidate, and each query awaits its own load.
       const hc = consumeHydratedCursor()
       let catchupId: string | null = null
-      let readyGate: Promise<void>
-      let dropRows = false
+      // No resume point: drop the rows, honestly. They were hydrated with no
+      // cursor, or this run replaces another whose rows core kept (a `reload()`,
+      // ADR-0028 D3). No watch of this run holds them, so nothing would remove one
+      // the server has since deleted. The truncate does not look for rows first: a
+      // commit of the replaced run can still be queued behind a persisting write,
+      // and lands later. Core's truncate replay reloads every live demand.
+      const dropRows = hc === "0" || (hc === null && restarted)
       if (hc !== null && hc !== "0") {
         const id = `${table}#hydrate#${++subSeq}`
         catchupId = id
         const done = (): void => {
           if (catchupId === id) catchupId = null
-          unsubscribeQuietly(id)
+          transport.unsubscribe(id)
         }
-        readyGate = transport.subscribe(
+        transport.subscribe(
           id,
           table,
           {
@@ -629,43 +561,26 @@ export function doCollectionOptions(opts: {
               truncateAll()
               done() // before the trailing resnapshot frames arrive
             },
+            onError: failRun,
           },
           undefined,
           undefined,
           undefined,
           hc,
         )
-      } else {
-        // No resume point: once connected, drop the rows, honestly. They were
-        // hydrated with no cursor, or this run replaces another whose rows
-        // core kept (a `reload()`, ADR-0028 D3). No watch of this run holds
-        // them, so nothing would remove one the server has since deleted.
-        // The truncate does not look for rows first: a commit of the replaced
-        // run can still be queued behind a persisting write, and lands later.
-        // Core's truncate replay reloads every live demand with fresh subs.
-        dropRows = hc === "0" || restarted
-        readyGate = transport.connect()
       }
-      // A failed gate fails the first load loud (preload() rejects with the
-      // cause) instead of hanging. Without a hydration catch-up nothing
-      // retries it: the transport reconnects only for live subscriptions, and
-      // this run has none yet. The app starts a new run with `reload()`
-      // (ADR-0028 D2).
-      //
-      // Only the gate itself can fail the load. What runs once it is open is
-      // not under failLoad: applying the truncate makes the collection ready
-      // in core, which runs the app's ready callbacks, and one that throws
-      // surfaces from this commit. It is the app's error. It goes uncaught, as
-      // a throw from markReady() does, and the collection stays ready.
-      void readyGate.then(() => {
+      // After `sync` has returned, so core has this run's handlers. A ready
+      // callback of the app that throws surfaces from here: it is the app's error.
+      void Promise.resolve().then(() => {
+        if (!alive) return
         if (dropRows) truncateAll()
         markReady()
-      }, failLoad)
+      })
 
-      const openWatch = (o: LoadSubsetOptions, onReady: () => void, onFail: (e: unknown) => void, onRefused: () => void): Watch => {
-        let accept!: (ok: boolean) => void
+      const openWatch = (o: LoadSubsetOptions, onReady: () => void, onFail: (e: unknown) => void): Watch => {
+        let accept!: () => void
         let failAccept!: (e: unknown) => void
-        const accepted = new Promise<boolean>((res, rej) => {
+        const accepted = new Promise<void>((res, rej) => {
           accept = res
           failAccept = rej
         })
@@ -694,7 +609,7 @@ export function doCollectionOptions(opts: {
           },
           onSnapEnd: () => {
             w.bootstrapped = true
-            w.accept(true)
+            w.accept()
             afterApplied(flush(), onReady, onFail)
           },
           onDelta: (op, key, cols) => {
@@ -705,20 +620,6 @@ export function doCollectionOptions(opts: {
           },
           onUptodate: () => flush(),
           onReset: () => {
-            if (!w.bootstrapped) {
-              // Before its first snapshot a reset can only be a refusal
-              // (unsupported predicate, sub cap, unknown collection): a sub that
-              // never bootstrapped never resubscribes with `since`, so no
-              // below-floor reset reaches it. It holds no rows. Settle its load
-              // and touch nothing else — a truncate here would loop (truncate →
-              // replay → the same refusal).
-              watches.delete(w)
-              w.accept(false)
-              unsubscribeQuietly(w.subId)
-              onRefused()
-              onReady()
-              return
-            }
             // Below the retention floor on reconnect: whatever this watch held
             // may be stale, and so may rows that covered fetches and cursor pages
             // attributed to it, which its bounded resnapshot never restores. Only
@@ -731,11 +632,18 @@ export function doCollectionOptions(opts: {
           // snapshot (reconnect before its snap-end): drop what the partial one
           // delivered, so a row deleted meanwhile does not survive the restart.
           onRestart: () => dropHolds(w),
+          onError: (e) => {
+            if (w.bootstrapped) return failRun(e)
+            // Its first load failed. Nothing else depended on it but the requests
+            // waiting to be covered by it, which fail with it.
+            watches.delete(w)
+            dropHolds(w)
+            flush()
+            failAccept(e)
+            onFail(e)
+          },
         }
-        void transport.subscribe(w.subId, table, handler, o.where, o.orderBy, o.limit).catch((e) => {
-          onFail(e)
-          failAccept(e) // requests waiting to be covered by it fail with it
-        })
+        transport.subscribe(w.subId, table, handler, o.where, o.orderBy, o.limit)
         return w
       }
 
@@ -780,25 +688,17 @@ export function doCollectionOptions(opts: {
         // A request cancelled, a truncate (new generation), or a session cleaned
         // up meanwhile: install nothing (cooperative cancellation; a page
         // read before a truncate would come back as an unheld ghost).
-        if (!alive || o.signal?.aborted || g !== gen) return
+        if (!alive || o.signal?.aborted || g !== gen || (cover && !watches.has(cover))) return
         // A subset load settles only once its rows are visible.
         await installPage(page, cover)
       }
 
       /** A request a watch covers: its exact rows in one fetch, once the DO has
-       *  accepted the watch. A refused watch covers nothing: the request then
-       *  opens its own. */
+       *  accepted the watch. */
       const fetchCovered = async (acq: Acquisition, o: LoadSubsetOptions, w: Watch): Promise<void> => {
-        if (!(await w.accepted)) {
-          if (!alive || acq.released || acq.gen !== gen) return
-          unpin(w)
-          await new Promise<void>((resolve, reject) => {
-            acq.watch = openWatch(o, resolve, reject, () => {
-              if (acquisitions.get(acq.key) === acq) acquisitions.delete(acq.key)
-            })
-          })
-          return
-        }
+        const askedAt = Date.now()
+        await w.accepted
+        if (!alive || acq.released || acq.gen !== gen) return
         const page = await transport.fetch({
           t: "fetch",
           fetchId: `${table}#fetch#${++subSeq}`,
@@ -806,7 +706,7 @@ export function doCollectionOptions(opts: {
           where: o.where,
           orderBy: o.orderBy,
           limit: o.limit,
-        })
+        }, askedAt)
         // Released by every owner, or from before a truncate: install nothing. An
         // acquisition can be shared, so one owner's abort does not cancel it —
         // core releases an aborted owner, and the last release sets `released`.
@@ -829,10 +729,19 @@ export function doCollectionOptions(opts: {
         return { where, signal: o.signal }
       }
 
+      /** Give up an acquisition: its place in the map and its pin. */
+      const release = (acq: Acquisition): void => {
+        if (acq.released) return
+        acq.released = true
+        if (acquisitions.get(acq.key) === acq) acquisitions.delete(acq.key)
+        if (acq.watch) unpin(acq.watch)
+      }
+
       const loadSubset = (core: LoadSubsetOptions): true | Promise<void> => {
+        if (!alive) return Promise.reject(new Error(`on-demand '${table}': this sync run has ended`))
         if (core.cursor) return loadMore(core)
-        // Bookkeeping (`outstanding`, `acquisitionOf`) is by the object core
-        // passed, which it releases with; everything else uses the sent request.
+        // `outstanding` is by the object core passed, which it releases with;
+        // everything else uses the sent request.
         const o = sendable(core)
         // Neither a watch's snapshot nor a fetch can skip rows without a cursor:
         // fail loud rather than answer with the wrong page. (Upstream pairs a
@@ -840,12 +749,13 @@ export function doCollectionOptions(opts: {
         if (o.offset) {
           return Promise.reject(new Error(`on-demand '${table}': a subset request with offset ${o.offset} and no cursor is unsupported`))
         }
-        outstanding.set(core, (outstanding.get(core) ?? 0) + 1)
         const key = requestKey(o)
+        const owned = outstanding.get(core) ?? []
+        outstanding.set(core, owned)
         const existing = acquisitions.get(key)
         if (existing) {
           existing.refs++
-          acquisitionOf.set(core, existing)
+          owned.push(existing)
           return existing.ready
         }
         let resolve!: () => void
@@ -854,11 +764,15 @@ export function doCollectionOptions(opts: {
           resolve = res
           reject = rej
         })
-        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, gen, settle: () => resolve(), fail: reject }
+        const fail = (e: unknown): void => {
+          release(acq)
+          reject(e)
+        }
+        const acq: Acquisition = { key, refs: 1, ready, watch: null, released: false, gen, settle: resolve, fail }
         acquisitions.set(key, acq)
-        acquisitionOf.set(core, acq)
-        // A send failure or rejected receipt rejects THIS load (core surfaces it
-        // per subscription as loadSubset:error), not the whole collection.
+        owned.push(acq)
+        // An error or a rejected receipt rejects THIS load (core surfaces it per
+        // subscription as loadSubset:error), not the whole collection.
         //
         // A pending watch covers too: a compatible request mounted in the same
         // tick waits for it rather than opening a second subscription.
@@ -866,15 +780,12 @@ export function doCollectionOptions(opts: {
         if (cover) {
           cover.pins++
           acq.watch = cover
-          fetchCovered(acq, o, cover).then(resolve, reject)
+          fetchCovered(acq, o, cover).then(resolve, fail)
         } else {
           // Forward orderBy/limit so the snapshot is this request's bounded
           // window (recent N), not the whole where-subset. The watch's
           // predicate is still `where`, so entering rows are delivered.
-          acq.watch = openWatch(o, resolve, reject, () => {
-            // Refused: a later identical request tries again.
-            if (acquisitions.get(key) === acq) acquisitions.delete(key)
-          })
+          acq.watch = openWatch(o, resolve, fail)
         }
         return ready
       }
@@ -887,15 +798,10 @@ export function doCollectionOptions(opts: {
         // with the options object it loaded. A repeat
         // release, or an object that was never loaded, is a no-op — releasing by
         // an equal object's request key could release another owner's load.
-        const acq = acquisitionOf.get(o)
-        const n = outstanding.get(o) ?? 0
-        if (!acq || n <= 0) return
-        outstanding.set(o, n - 1)
-        if (acq.released || --acq.refs > 0) return
-        acq.released = true
+        const acq = outstanding.get(o)?.shift()
+        if (!acq || acq.released || --acq.refs > 0) return
         acq.settle() // released before its rows arrived: nothing will settle it now
-        if (acquisitions.get(acq.key) === acq) acquisitions.delete(acq.key)
-        if (acq.watch) unpin(acq.watch)
+        release(acq)
       }
 
       return {
@@ -903,18 +809,7 @@ export function doCollectionOptions(opts: {
         unloadSubset,
         cleanup: () => {
           hydratedCursor = null // GC wiped the rows; a retained cursor would lie
-          alive = false
-          // Unsubscribe what this collection owns — never close the transport:
-          // it is the caller's and may serve other collections (a shared
-          // transport stopped delivering to them when on-demand closed it).
-          for (const w of watches) {
-            w.accept(false)
-            unsubscribeQuietly(w.subId)
-          }
-          watches.clear()
-          holders.clear()
-          acquisitions.clear()
-          if (catchupId !== null) unsubscribeQuietly(catchupId)
+          endRun((a) => a.settle())
         },
       }
     }
@@ -932,29 +827,74 @@ export function doCollectionOptions(opts: {
     // D8). A restart must not hand the replaced run's late frames to the new
     // handler: a leftover snap-end would pass for a whole snapshot (ADR-0028).
     const eagerSubId = `${table}#${++subSeq}`
-    {
-      const hc = consumeHydratedCursor()
-      const handler = makeHandler(markReady, { reconcileSnapshots: true })
-      if (hc !== null) {
-        // Hydrated (ADR-0011 D3): the rows were applied upstream as synced
-        // upserts before we ran. Resume from the dehydrated cursor (server
-        // catch-up; below the floor an honest reset + resnapshot) — or, with
-        // no resume point ("0"), take a fresh snapshot and reconcile it.
-        // Ready NOW: stale-while-revalidate is the explicit SSR contract —
-        // first paint renders the hydrated rows, the boundary converges them.
-        // So a dial that fails here is not a failed load (see failLoad): the
-        // transport retries it.
-        void transport
-          .subscribe(eagerSubId, table, handler, where, undefined, undefined, hc === "0" ? undefined : hc)
-          .catch(failLoad)
-        markReady()
-      } else {
-        // A first-connect failure fails the first load loud (preload()
-        // rejects). The run stays failed, and the app calls `reload()`
-        // (ADR-0028 D2).
-        void transport.subscribe(eagerSubId, table, handler, where).catch(failLoad)
-      }
+    /** The one way this run ends by itself. */
+    const fail = (e: unknown): void => {
+      transport.unsubscribe(eagerSubId)
+      params.fail(e)
     }
+    // The keys of the snapshot in progress. A snapshot is authoritative SET
+    // semantics over the synced rows: held keys absent from it were deleted
+    // server-side, and snapshots carry no tombstones (ADR-0011 D4). The rest is
+    // deleted at ITS boundary; no truncate, so a hydrated first paint never
+    // flashes empty. An EMPTY snapshot (the server wiped the table) still
+    // reconciles everything away.
+    let snapKeys = new Set<string>()
+    const handler: SubHandler = {
+      onSnap: (_key, row) => {
+        ensureBegin()
+        const key = getKey(row as Record<string, unknown>)
+        snapKeys.add(key)
+        // A held key's snapshot row is an upsert: hydrated rows may have
+        // changed since dehydration, and a differing insert would throw
+        // DuplicateKeySyncError. With the C1′ barrier a snapshot row is
+        // never staler than the held synced row, so the snapshot wins.
+        write(syncedHas(key) ? { type: "update", value: row } : { type: "insert", value: row })
+      },
+      onSnapEnd: () => {
+        const sd = syncedData()
+        if (!sd) throw new Error("snapshot reconcile requires collection._state.syncedData (incompatible @tanstack/db)")
+        for (const key of sd.keys()) {
+          // ensureBegin only when a delete is actually due — the common
+          // converged/empty case stays boundary-free.
+          if (!snapKeys.has(key)) {
+            ensureBegin()
+            write({ type: "delete", key })
+          }
+        }
+        snapKeys = new Set()
+        afterApplied(flush(), markReady, fail)
+      },
+      onDelta: (op, key, cols) => writeDelta(op, key as string, cols),
+      // The transport restarts a sub that never bootstrapped from a fresh
+      // snapshot (a drop before its snap-end). Undo what the partial snapshot
+      // wrote, in the still-open transaction, so a row deleted meanwhile is not
+      // carried over; rows that still exist are re-upserted by the
+      // replacement before the commit (no flash).
+      onRestart: () => {
+        for (const key of snapKeys) {
+          ensureBegin()
+          write({ type: "delete", key })
+        }
+        snapKeys = new Set()
+      },
+      onUptodate: () => flush(),
+      onReset: () => {
+        flush()
+        begin()
+        truncate()
+        afterApplied(track(commit()), () => {}, fail)
+      },
+      onError: fail,
+    }
+    const hc = consumeHydratedCursor()
+    // Hydrated (ADR-0011 D3): the rows were applied upstream as synced upserts
+    // before we ran. Resume from the dehydrated cursor (server catch-up; below
+    // the floor an honest reset + resnapshot) — or, with no resume point ("0"),
+    // take a fresh snapshot and reconcile it.
+    transport.subscribe(eagerSubId, table, handler, where, undefined, undefined, hc === null || hc === "0" ? undefined : hc)
+    // Ready NOW when hydrated: stale-while-revalidate is the explicit SSR
+    // contract — first paint renders the hydrated rows, the boundary converges them.
+    if (hc !== null) markReady()
     return () => {
       hydratedCursor = null // GC wiped the rows; a retained cursor would lie
       transport.unsubscribe(eagerSubId)

@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { expect, it, vi } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 
@@ -17,7 +18,7 @@ it("honours a subclass tickMs field without flushing at the constructor's defaul
   const room = `tick-override-${crypto.randomUUID()}`
   const response = await SELF.fetch(`https://example.com/slow/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = response.webSocket!
-  ws.accept()
+  await sayHello(ws)
   const frames: Array<ServerFrame> = []
   ws.addEventListener("message", (event) => {
     frames.push(codec.decode((event as MessageEvent).data as ArrayBuffer) as ServerFrame)

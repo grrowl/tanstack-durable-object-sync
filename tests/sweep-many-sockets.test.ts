@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: the orphan-subscription sweep (ADR-0019 D4) rides compaction under
 // `ctx.waitUntil`. It used to bind one SQL parameter per live socket, and
@@ -17,7 +18,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/maint/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 const send = (ws: WebSocket, f: ClientFrame): void => ws.send(codec.encode(f))
@@ -53,6 +54,7 @@ describe("orphan-sub sweep with more live sockets than SQLite binds", () => {
       s.storage.sql.exec(
         "INSERT INTO _sync_subs(socket_id, sub_id, collection, where_ir) VALUES('dead-socket','s9','messages',NULL)",
       )
+      s.storage.sql.exec("INSERT INTO _sync_sockets(socket_id) VALUES('dead-socket')") // it had said hello
     })
     const subRows = (): Promise<Array<string>> =>
       runInDurableObject(maint(room), (_i, s) =>
@@ -69,6 +71,11 @@ describe("orphan-sub sweep with more live sockets than SQLite binds", () => {
       const ids = await subRows()
       return !ids.includes("dead-socket") && ids.length === 1
     })
+    const hellos = await runInDurableObject(maint(room), (_i, s) =>
+      s.storage.sql.exec<{ socket_id: string }>("SELECT socket_id FROM _sync_sockets").toArray().map((r) => r.socket_id),
+    )
+    expect(hellos).toHaveLength(101)
+    expect(hellos).not.toContain("dead-socket")
     for (const s of sockets) s.close()
   })
 })

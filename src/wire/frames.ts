@@ -16,6 +16,16 @@ export type Cursor = string
  *  SQLite's largest INTEGER (2^63 - 1) (ADR-0012 amendment 2026-11-17). */
 export const POSITION = /^(0|[1-9][0-9]{0,18})$/
 export type TxId = string
+
+/** The version both ends name in their hello. Raise it when a peer of the
+ *  previous version would misread a frame. */
+export const PROTOCOL_VERSION = 1
+/** Close code for a socket that did not begin with a hello of this version. In
+ *  the application range, so a client does not retry it. */
+export const CLOSE_PROTOCOL = 4400
+
+/** Why the server could not serve a read. The detail stays in the server's log. */
+export type ReadErrorCode = "UNKNOWN_COLLECTION" | "UNSUPPORTED_QUERY" | "LIMIT" | "INTERNAL"
 export type RowOp = "insert" | "update" | "delete"
 
 /** Placeholder for the @tanstack/db BasicExpression IR (tightened in M5). */
@@ -31,6 +41,9 @@ export interface MutOp {
 }
 
 export type ClientFrame =
+  // The first frame on every socket. The client sends nothing else until the
+  // server's hello arrives.
+  | { t: "hello"; v: number }
   | {
       t: "sub"
       subId: string
@@ -69,6 +82,9 @@ export type ClientFrame =
     }
 
 export type ServerFrame =
+  // Answers the client's hello. `logId` names the object's log: made once with
+  // its storage, so another id means another history.
+  | { t: "hello"; v: number; logId: string }
   // Snapshot rows (full row) then a boundary; client truncates + applies.
   | { t: "snap"; sub: string; key: unknown; row: unknown; seq: Cursor }
   | { t: "snap-end"; sub: string; seq: Cursor }
@@ -83,7 +99,11 @@ export type ServerFrame =
   // Mutation receipt (the no-subscription-match path lives here; ADR-0002 C1/C2).
   | { t: "committed"; txId: TxId; seq: Cursor; result?: unknown }
   | { t: "rejected"; txId: TxId; error: { code?: string; message: string } }
-  // Compaction/rotation reset — client truncates and resnapshots (ADR-0002 C5).
+  // The one answer to a `sub` or `fetch` the server could not serve. `id` is the
+  // subId or the fetchId. A refused sub is not registered.
+  | { t: "error"; request: "sub" | "fetch"; id: string; code: ReadErrorCode }
+  // A valid sub needs a new baseline: the client truncates and a snapshot
+  // follows (ADR-0002 C5).
   | { t: "reset"; sub?: string }
   // Response to a `fetch`: the page's rows, in one frame (no live sub).
   | { t: "page"; fetchId: string; rows: Array<unknown>; seq: Cursor }

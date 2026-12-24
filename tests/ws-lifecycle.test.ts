@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: the lifecycle is the load-bearing transport. These drive a real
 // WebSocket through workerd end to end. They pin: the upgrade contract, the
@@ -16,7 +17,7 @@ async function openWs(path: string, headers: Record<string, string> = {}): Promi
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

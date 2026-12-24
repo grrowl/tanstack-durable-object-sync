@@ -32,8 +32,7 @@ function compilePredicate(where: unknown): (row: Record<string, unknown>) => boo
     // hand-built `ne`, which it does not know — only `not(eq(...))`). The SQL
     // snapshot floor (sql-compiler.ts) and this JS delta floor MUST be the same
     // set, or a sub's membership depends on which path decided it. Re-throw as
-    // UnsupportedPredicateError so handleSub rejects the sub with a `reset`
-    // (fail loud) instead of letting this escape uncaught and hang the client. (ADR-0013)
+    // UnsupportedPredicateError so the read is refused as unsupported (ADR-0013).
     throw new UnsupportedPredicateError(
       `predicate not compilable by @tanstack/db evaluator: ${e instanceof Error ? e.message : String(e)}`,
     )
@@ -146,8 +145,20 @@ export function deletePersistedSub(sql: SqlStorage, socketId: string, subId: str
   sql.exec("DELETE FROM _sync_subs WHERE socket_id = ? AND sub_id = ?", socketId, subId)
 }
 
-export function deletePersistedSocketSubs(sql: SqlStorage, socketId: string): void {
+/** Forget a closed socket: its subscriptions and its record. */
+export function deletePersistedSocket(sql: SqlStorage, socketId: string): void {
   sql.exec("DELETE FROM _sync_subs WHERE socket_id = ?", socketId)
+  sql.exec("DELETE FROM _sync_sockets WHERE socket_id = ?", socketId)
+}
+
+/** Record a socket: `null` when it is accepted, its version when it says hello. */
+export function persistSocket(sql: SqlStorage, socketId: string, version: number | null): void {
+  sql.exec("INSERT OR REPLACE INTO _sync_sockets(socket_id, version) VALUES (?, ?)", socketId, version)
+}
+
+/** What `persistSocket` recorded; undefined for a socket with no record. */
+export function persistedVersion(sql: SqlStorage, socketId: string): number | null | undefined {
+  return sql.exec<{ version: number | null }>("SELECT version FROM _sync_sockets WHERE socket_id = ?", socketId).toArray()[0]?.version
 }
 
 export function loadPersistedSubs(sql: SqlStorage, socketId: string): Array<PersistedSub> {
@@ -166,16 +177,11 @@ export function loadPersistedSubs(sql: SqlStorage, socketId: string): Array<Pers
 
 /** Drop rows for sockets that are no longer live — hygiene for sockets that
  *  died without a webSocketClose (hard termination). Rides compaction
- *  (ADR-0019 D4); nothing polls. An empty `liveSocketIds` clears the table. */
-export function sweepOrphanSubs(sql: SqlStorage, liveSocketIds: ReadonlySet<string>): void {
-  if (liveSocketIds.size === 0) {
-    sql.exec("DELETE FROM _sync_subs")
-    return
-  }
+ *  (ADR-0019 D4); nothing polls. */
+export function sweepOrphanSockets(sql: SqlStorage, liveSocketIds: ReadonlySet<string>): void {
   // One JSON parameter, not one per socket: Durable Object SQLite binds at most
   // 100 per statement, and a DO can hold more live sockets than that.
-  sql.exec(
-    "DELETE FROM _sync_subs WHERE socket_id NOT IN (SELECT value FROM json_each(?))",
-    JSON.stringify(Array.from(liveSocketIds)),
-  )
+  const live = JSON.stringify(Array.from(liveSocketIds))
+  sql.exec("DELETE FROM _sync_subs WHERE socket_id NOT IN (SELECT value FROM json_each(?))", live)
+  sql.exec("DELETE FROM _sync_sockets WHERE socket_id NOT IN (SELECT value FROM json_each(?))", live)
 }

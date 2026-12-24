@@ -22,6 +22,7 @@ function recorder(): Recorder {
       onDelta: (op, k, c) => events.push(["d", op, k, c]),
       onUptodate: () => events.push(["uptodate"]),
       onReset: () => events.push(["reset"]),
+      onError: () => {},
     },
   }
 }
@@ -60,7 +61,8 @@ describe("transport auto-reconnect + resubscribe (M7)", () => {
     })
 
     const { events, handler } = recorder()
-    await t.subscribe("s1", "messages", handler)
+    t.subscribe("s1", "messages", handler)
+    await t.connect()
     await waitFor(() => events.some((e) => e[0] === "snap-end")) // snapshot incl. seed; appliedSeq>0
     expect(events.some((e) => e[0] === "snap" && e[1] === "seed")).toBe(true)
     const before = events.length

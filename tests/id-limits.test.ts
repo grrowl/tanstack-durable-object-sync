@@ -3,16 +3,16 @@ import { describe, expect, it } from "vitest"
 import { encodeResult } from "../src/server/dedup.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY (ADR-0012 amendment 2026-11-17, id lengths): the only bound on a client's
 // ids was the frame size. A sub id is echoed in every frame of its sub and
 // stored in `_sync_subs`, so a 600 000 character sub id made every delta for it
 // that long; a txId is stored in `_sync_seen_tx`. An id (`subId`, `fetchId`,
 // `txId`) may be at most 256 UTF-8 bytes, and a collection or command name at
-// most 128. A frame over a limit gets its own frame type's refusal, which
-// echoes the id once, and nothing is stored or registered: `reset` for a sub,
-// an empty `page` for a fetch, `rejected` with LIMIT_EXCEEDED for a mut or a
-// call. An unsub over the limit is ignored. The unit is the UTF-8 byte, the form
+// most 128. A frame over a limit gets a refusal that echoes the
+// id once, and nothing is stored or registered: `error` with LIMIT for a sub or
+// a fetch, `rejected` with LIMIT_EXCEEDED for a mut or a call. An unsub over the limit is ignored. The unit is the UTF-8 byte, the form
 // in which an id is stored and sent, so a non-ASCII id is counted by its bytes.
 
 const codec = createFrameCodec()
@@ -22,7 +22,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -67,7 +67,7 @@ const widths: Array<[string, string, string]> = [
 
 describe("ids over 256 UTF-8 bytes are refused with their own reply (ADR-0012 amendment 2026-11-17)", () => {
   for (const [width, at, over] of widths) {
-    it(`sub (${width}): at the limit is served; over it gets one reset, nothing stored, no later delta`, async () => {
+    it(`sub (${width}): at the limit is served; over it gets one LIMIT error, nothing stored, no later delta`, async () => {
       const room = `idlim-sub-${width}-${crypto.randomUUID()}`
       const ws = await openWs(room)
       const r = recorder(ws)
@@ -77,14 +77,14 @@ describe("ids over 256 UTF-8 bytes are refused with their own reply (ADR-0012 am
       send(ws, insert("t1", "a"))
       await r.until((f) => f.t === "committed")
 
-      expect(r.frames.filter((f) => f.sub === over)).toEqual([{ t: "reset", sub: over }])
+      expect(r.frames.filter((f) => f.sub === over || f.t === "error")).toEqual([{ t: "error", request: "sub", id: over, code: "LIMIT" }])
       expect(r.frames.some((f) => f.t === "d" && f.sub === at && f.key === "a")).toBe(true)
       const stored = await query<{ sub_id: string }>(room, "SELECT sub_id FROM _sync_subs")
       expect(stored.map((s) => s.sub_id)).toEqual([at])
       ws.close()
     })
 
-    it(`fetch (${width}): at the limit gets rows; over it gets an empty page`, async () => {
+    it(`fetch (${width}): at the limit gets rows; over it gets a LIMIT error`, async () => {
       const room = `idlim-fetch-${width}-${crypto.randomUUID()}`
       const ws = await openWs(room)
       const r = recorder(ws)
@@ -94,11 +94,9 @@ describe("ids over 256 UTF-8 bytes are refused with their own reply (ADR-0012 am
       send(ws, { t: "fetch", fetchId: at, collection: "messages" })
       await r.until((f) => f.t === "page" && f.fetchId === at)
 
+      expect(r.frames.filter((f) => f.t === "error")).toEqual([{ t: "error", request: "fetch", id: over, code: "LIMIT" }])
       const pages = r.frames.filter((f): f is Extract<ServerFrame, { t: "page" }> => f.t === "page")
-      expect(pages.map((p) => [p.fetchId, p.rows.length])).toEqual([
-        [over, 0],
-        [at, 1],
-      ])
+      expect(pages.map((p) => [p.fetchId, p.rows.length])).toEqual([[at, 1]])
       ws.close()
     })
 
@@ -175,7 +173,7 @@ describe("ids over 256 UTF-8 bytes are refused with their own reply (ADR-0012 am
     send(ws, insert("t1", "a"))
     await r.until((f) => f.t === "committed")
     expect(r.frames.some((f) => f.t === "d" && f.sub === "ok" && f.key === "a")).toBe(true)
-    expect(r.frames.filter((f) => f.t === "reset" || f.t === "rejected" || (f.sub ?? "ok") !== "ok")).toEqual([])
+    expect(r.frames.filter((f) => f.t === "error" || f.t === "rejected" || (f.sub ?? "ok") !== "ok")).toEqual([])
     ws.close()
   })
 
@@ -233,10 +231,10 @@ describe("names over 128 UTF-8 bytes (ADR-0012 amendment 2026-11-17)", () => {
     const r = recorder(ws)
     send(ws, { t: "sub", subId: "s", collection: "m".repeat(129) })
     send(ws, { t: "fetch", fetchId: "f", collection: "m".repeat(129) })
-    await r.until((f) => f.t === "page")
+    await r.until((f) => f.t === "error" && f.request === "fetch")
     expect(r.frames).toEqual([
-      { t: "reset", sub: "s" },
-      { t: "page", fetchId: "f", rows: [], seq: "0" },
+      { t: "error", request: "sub", id: "s", code: "UNKNOWN_COLLECTION" },
+      { t: "error", request: "fetch", id: "f", code: "UNKNOWN_COLLECTION" },
     ])
     expect(await query(room, "SELECT sub_id FROM _sync_subs")).toEqual([])
     ws.close()

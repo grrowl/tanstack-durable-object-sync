@@ -32,9 +32,6 @@ type Hooked = {
 
 function spyTransport(calls: Array<string>): Transport<Api> {
   return {
-    connect: async () => {
-      calls.push("connect")
-    },
     subscribe: async (subId, _collection, _handler, _where, _orderBy, _limit, since) => {
       calls.push(`sub:${subId}:since=${since ?? "none"}`)
     },
@@ -63,7 +60,7 @@ const controls = {
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
 
 describe("hydrated on-demand start ordering", () => {
-  it("ready waits for the catch-up sub to be SENT; the catch-up precedes any subset sub", async () => {
+  it("the catch-up is registered before ready, so it precedes any subset sub", async () => {
     const calls: Array<string> = []
     const opts = doCollectionOptions({
       transport: spyTransport(calls),
@@ -81,7 +78,7 @@ describe("hydrated on-demand start ordering", () => {
     expect(ready).toBeGreaterThan(catchup)
   })
 
-  it("without hydration there is no catch-up sub and ready follows connect", async () => {
+  it("without hydration there is no catch-up sub, and ready needs no socket", async () => {
     const calls: Array<string> = []
     const opts = doCollectionOptions({
       transport: spyTransport(calls),
@@ -333,6 +330,24 @@ describe("commit receipts (SyncAppliedReceipt)", () => {
     h!.onSnap(undefined, { id: "a", body: "x" })
     h!.onSnapEnd() // flush → rejected receipt
     await expect(settled).resolves.toBe("rejected:aborted application")
+  })
+
+  it("a hydration catch-up that ends with an error fails the collection: its rows may be stale", async () => {
+    const calls: Array<string> = []
+    const handlers = new Map<string, import("../src/client/transport.ts").SubHandler>()
+    const opts = doCollectionOptions({
+      transport: capturingTransport(calls, handlers),
+      table: "messages",
+      getKey: (r) => r.id,
+      syncMode: "on-demand",
+    }) as unknown as Hooked
+    opts.sync.importSyncMeta({ v: 1, cursor: "5" })
+    const failed: Array<unknown> = []
+    opts.sync.sync({ ...controls, markReady: () => {}, fail: (e: unknown) => failed.push(e) } as never)
+    await flush()
+    const error = new Error("transport ended")
+    ;[...handlers.values()][0]!.onError(error)
+    expect(failed).toEqual([error])
   })
 
   it("exportSyncMeta never claims a boundary whose receipt is unsettled", async () => {

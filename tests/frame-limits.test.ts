@@ -20,6 +20,8 @@ import {
   WebSocketTransport,
   type WebSocketLike,
 } from "../src/client/transport.ts";
+import { createFrameCodec } from "../src/wire/frame-codec.ts";
+import { answersHello } from "./hello.ts";
 import type { TestApi } from "./test-worker.ts";
 
 function makeTransport(
@@ -279,40 +281,42 @@ describe("oversize client mutation frames (ADR-0018)", () => {
     t.close();
   });
 
-  it("surfaces a synchronous send() failure immediately with a clean waiter — never a confirmation timeout", async () => {
-    // workerd refuses some sends synchronously (e.g. frames over its own cap).
-    // The transport must reject with THAT error right away and clean up the
-    // pending-receipt waiter/timer (codex review) — not sit on an armed
-    // timeout and report a generic "confirmation timeout" later.
-    const boom = new Error("socket refused the send");
-    const fake: WebSocketLike = {
-      send: () => {
-        throw boom;
-      },
-      close: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    };
+  it("a socket that refuses a send is given up: the write goes out on the next one", async () => {
+    // workerd throws from `send` on a socket that is already closing. That socket
+    // cannot be trusted with anything after it, and its close event may never come.
+    const codec = createFrameCodec();
+    const sockets: Array<{ closed: boolean; writes: number }> = [];
     const t = new WebSocketTransport({
       url: "https://example.com/unused",
-      open: () => fake,
-      timeoutMs: 500,
+      reconnectDelay: () => 1,
+      open: () => {
+        const listeners = new Map<string, (ev: { data?: unknown }) => void>();
+        const state = { closed: false, writes: 0 };
+        const refuses = sockets.push(state) === 1;
+        return {
+          send: (data) => {
+            if (answersHello(data, (type, ev) => listeners.get(type)!(ev))) return;
+            state.writes++;
+            if (refuses) throw new Error("socket refused the send");
+            queueMicrotask(() => listeners.get("message")!({ data: codec.encode({ t: "committed", txId: "tx", seq: "1" }) }));
+          },
+          close: () => void (state.closed = true),
+          addEventListener: (type, l) => void listeners.set(type, l),
+          removeEventListener: () => {},
+        } satisfies WebSocketLike;
+      },
     });
     await t.connect();
-    const start = Date.now();
-    let err: unknown;
-    try {
-      await t.sendMut({
-        t: "mut",
-        txId: "fl-syncfail-tx",
-        collection: "messages",
-        ops: [{ type: "insert", key: "k", cols: { id: "k", body: "small" } }],
-      });
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBe(boom);
-    expect(Date.now() - start).toBeLessThan(400);
+    await t.sendMut({
+      t: "mut",
+      txId: "tx",
+      collection: "messages",
+      ops: [{ type: "insert", key: "k", cols: { id: "k", body: "small" } }],
+    });
+    expect(sockets).toEqual([
+      { closed: true, writes: 1 },
+      { closed: false, writes: 1 },
+    ]);
     t.close();
   });
 });

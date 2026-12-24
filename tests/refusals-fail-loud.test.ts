@@ -4,36 +4,13 @@ import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
 import { WebSocketTransport, type WebSocketLike } from "../src/client/transport.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
-import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import type { ClientFrame, ReadErrorCode, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
-// bugbash F5 (design gap; the fix is a wire ADR, not written yet). WHY: every
-// refusal cause (unknown collection, malformed cursor, unsupported predicate,
-// sub cap) answers with the frame a genuinely EMPTY result gets — `page
-// rows:[]` for a fetch, `reset` with no snapshot for a sub — so the app sees a
-// successful empty load and a typo'd table or an off-floor query renders as
-// "no rows". The only trace is a server-side console.error.
-//
-// These are the scenarios a "refusals fail loud" design must satisfy, one per
-// cause and surface, each `it.fails` until that design lands. They assert only
-// what any such design must deliver — a correlated reply that is neither the
-// empty result's nor the below-floor `reset`; a load that rejects — not a frame
-// name or error type; the ADR picks those, and its fix should tighten these to
-// them. The passing tests pin what holds before AND after: an empty result
-// stays a success, and every refusal settles promptly (so a hang cannot hide
-// behind a `.fails`).
-//
-// Existing tests that pin "refusal = empty" as correct today; a fix must
-// supersede them deliberately (not changed here):
-//   - sync-read.test.ts        "subscribing to an unknown collection fails safe with reset"
-//   - wire-hardening.test.ts   "subscription cap: third sub on 2-cap DO → reset; …"
-//   - on-demand.test.ts        "resolves loadSubset on a rejected sub (reset, no snap-end) instead of hanging"
-//   - on-demand.test.ts        "rejects a malformed cursor (missing a half) instead of scanning the table" (expects [])
-//   - on-demand-contracts.test.ts "a request covered by a pending watch that is then refused opens its own" (fake reset)
-//   - on-demand-contracts.test.ts "an unsupported predicate beside a valid subset: …" swallows bad.preload()'s outcome;
-//     its containment assertions should survive a fix.
-// Precedent: the SSR read path already fails loud on an unknown collection
-// (read-sync-snapshot.test.ts "throws on an unknown collection (fail loud, not empty-success)").
+// WHY (docs/contract.md line 6): a read the server could not serve is answered
+// with an error that names the request. An empty answer always means "no rows
+// match", so a typo'd table or an off-floor query cannot render as "no rows".
 
 const codec = createFrameCodec()
 const ref = (col: string) => ({ type: "ref", path: [col] })
@@ -45,14 +22,14 @@ const HALF_CURSOR = { whereFrom: fn("gt", ref("body"), val("")) } // whereCurren
 async function openWs(path: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com${path}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket!
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
-type Correlated = ServerFrame & { fetchId?: string; sub?: string; subId?: string }
+type Correlated = ServerFrame & { fetchId?: string; sub?: string; id?: string }
 
 /** Send `f`, resolve with the first frame correlated to it that is not a row
- *  (`snap`/`d`). Never rejects: a missing reply resolves `undefined`. */
+ *  (`snap`/`d`). A missing reply resolves `undefined`. */
 function reply(ws: WebSocket, f: ClientFrame, id: string, timeoutMs = 2000): Promise<Correlated | undefined> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -62,7 +39,7 @@ function reply(ws: WebSocket, f: ClientFrame, id: string, timeoutMs = 2000): Pro
     const onMsg = (e: MessageEvent): void => {
       const x = codec.decode(e.data as ArrayBuffer) as Correlated
       if (x.t === "snap" || x.t === "d") return
-      if (x.fetchId === id || x.sub === id || x.subId === id) {
+      if (x.fetchId === id || x.sub === id || x.id === id) {
         clearTimeout(timer)
         ws.removeEventListener("message", onMsg)
         resolve(x)
@@ -82,7 +59,7 @@ async function seed(ns: DurableObjectNamespace, room: string): Promise<void> {
 
 type FetchBody = Omit<Extract<ClientFrame, { t: "fetch" }>, "t" | "fetchId">
 type SubBody = Omit<Extract<ClientFrame, { t: "sub" }>, "t" | "subId">
-type WireCase = { name: string; kind: "fetch" | "sub"; run: () => Promise<Correlated | undefined> }
+type WireCase = { name: string; kind: "fetch" | "sub"; code: ReadErrorCode; run: () => Promise<Correlated | undefined> }
 
 // Each case on a fresh LimitsTestDO (maxSubsPerSocket = 2) seeded with 3 rows.
 async function onLimitsSocket<T>(fn: (ws: WebSocket) => Promise<T>): Promise<T> {
@@ -95,25 +72,28 @@ async function onLimitsSocket<T>(fn: (ws: WebSocket) => Promise<T>): Promise<T> 
     ws.close()
   }
 }
-const fetchCase = (name: string, body: FetchBody): WireCase => ({
+const fetchCase = (name: string, code: ReadErrorCode, body: FetchBody): WireCase => ({
   name: `fetch refused for ${name}`,
   kind: "fetch",
+  code,
   run: () => onLimitsSocket((ws) => reply(ws, { t: "fetch", fetchId: "f1", ...body }, "f1")),
 })
-const subCase = (name: string, body: SubBody): WireCase => ({
+const subCase = (name: string, code: ReadErrorCode, body: SubBody): WireCase => ({
   name: `sub refused for ${name}`,
   kind: "sub",
+  code,
   run: () => onLimitsSocket((ws) => reply(ws, { t: "sub", subId: "s1", ...body }, "s1")),
 })
 const WIRE_CASES: Array<WireCase> = [
-  fetchCase("unknown collection", { collection: "nope" }),
-  fetchCase("malformed cursor (missing whereCurrent)", { collection: "messages", cursor: HALF_CURSOR as never }),
-  fetchCase("unsupported predicate (ilike)", { collection: "messages", where: ILIKE }),
-  subCase("unknown collection", { collection: "nope" }),
-  subCase("unsupported predicate (ilike)", { collection: "messages", where: ILIKE }),
+  fetchCase("unknown collection", "UNKNOWN_COLLECTION", { collection: "nope" }),
+  fetchCase("malformed cursor (missing whereCurrent)", "UNSUPPORTED_QUERY", { collection: "messages", cursor: HALF_CURSOR as never }),
+  fetchCase("unsupported predicate (ilike)", "UNSUPPORTED_QUERY", { collection: "messages", where: ILIKE }),
+  subCase("unknown collection", "UNKNOWN_COLLECTION", { collection: "nope" }),
+  subCase("unsupported predicate (ilike)", "UNSUPPORTED_QUERY", { collection: "messages", where: ILIKE }),
   {
     name: "sub refused over maxSubsPerSocket",
     kind: "sub",
+    code: "LIMIT",
     run: () =>
       onLimitsSocket(async (ws) => {
         await reply(ws, { t: "sub", subId: "s1", collection: "messages" }, "s1")
@@ -134,21 +114,10 @@ describe("F5 wire: a refusal is distinguishable from an empty result", () => {
     expect(snap?.t).toBe("snap-end")
   })
 
-  it("every refusal gets a prompt, correlated reply (never silence)", async () => {
-    for (const c of WIRE_CASES) expect(await c.run(), c.name).toBeDefined()
-  })
-
   for (const c of WIRE_CASES) {
-    it.fails(`${c.name}: the reply is neither the empty result nor a bare reset`, async () => {
-      const r = await c.run()
-      expect(r, "no correlated reply").toBeDefined()
-      if (c.kind === "fetch") {
-        const { fetchId: _id, seq: _seq, ...shape } = r as Correlated & { seq?: string }
-        expect(shape).not.toEqual({ t: "page", rows: [] }) // today: exactly this
-      } else {
-        expect(r!.t).not.toBe("snap-end")
-        expect(r!.t).not.toBe("reset") // today: `reset`, which also means "below the floor, resnapshot"
-      }
+    it(`${c.name}: one error that names the request and why`, async () => {
+      const id = c.name.includes("maxSubsPerSocket") ? "s3" : c.kind === "sub" ? "s1" : "f1"
+      expect(await c.run()).toEqual({ t: "error", request: c.kind, id, code: c.code })
     })
   }
 })
@@ -172,8 +141,7 @@ async function outcome(p: Promise<unknown>, ms = 1500): Promise<string> {
   ])
 }
 
-// `status` is set for eager collections: a refused eager sub should fail the
-// collection's readiness (`fail`), the route an eager receipt failure takes.
+// `status` is set for eager collections: a refused eager sub fails the collection.
 type AppCase = { name: string; run: () => Promise<{ o: string; status?: string }> }
 
 async function withTransport<T>(path: "sync" | "limits", fn: (t: WebSocketTransport<TestApi>) => Promise<T>): Promise<T> {
@@ -208,7 +176,7 @@ const APP_CASES: Array<AppCase> = [
     run: () =>
       withTransport("sync", async (t) => {
         const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where: ILIKE }))
-        return { o: await outcome(c.preload()), status: c.status } // today: ready, size 0; the server holds 3 matching rows
+        return { o: await outcome(c.preload()), status: c.status }
       }),
   },
   {
@@ -236,7 +204,7 @@ const APP_CASES: Array<AppCase> = [
       withTransport("sync", async (t) => {
         const messages = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (m) => m.id, syncMode: "on-demand" }))
         const q = createLiveQueryCollection((qb) => qb.from({ m: messages }).where(({ m }) => ilike(m.body, "%b%")))
-        return { o: await outcome(q.preload()) } // today: ready, size 0; the server holds 3 matching rows
+        return { o: await outcome(q.preload()) }
       }),
   },
   fetchApp("an unknown collection", { collection: "nope" }),
@@ -254,15 +222,11 @@ describe("F5 app: a refused load rejects instead of settling ready + empty", () 
     expect(size).toBe(3)
   })
 
-  it("every refused load settles promptly (never hangs)", async () => {
-    for (const c of APP_CASES) expect((await c.run()).o, c.name).not.toBe("pending")
-  })
-
   for (const c of APP_CASES) {
-    it.fails(c.name, async () => {
+    it(c.name, async () => {
       const { o, status } = await c.run()
-      expect(o).toMatch(/^rejected/) // today: resolved
-      if (status !== undefined) expect(status).toBe("error") // today: ready
+      expect(o).toMatch(/^rejected/)
+      if (status !== undefined) expect(status).toBe("error")
     })
   }
 })

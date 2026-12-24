@@ -6,16 +6,26 @@
 // always a contiguous applied prefix. There is no second ("acked") cursor.
 //
 // Confirmation rides the same stream: `sendMut`/`sendCall` resolve when the
-// server's `committed` for that txId arrives. Because the server flushes a
-// mutation's matched deltas before its `committed` (server-side C1 ordering),
-// by the time `committed` is processed the deltas are already applied and
-// `appliedSeq >= commitSeq` holds.
+// server's `committed` for that txId arrives, after the write's own deltas.
+//
+// The connection contract (docs/contract.md, "Connection"): every socket begins
+// with a hello. Whatever is pending (a subscription, a write, a fetch) waits in
+// one of three maps, and `install` sends all of it, in order, once per socket.
+// Each has one time limit from the moment it was asked for, so each one ends:
+// with its answer, with an error, or because its owner released it.
 //
 // The socket opener is injectable: the browser default is `new WebSocket(url)`;
 // other runtimes (and tests) provide an already-connected socket.
 
 import { createFrameCodec } from "../wire/frame-codec.ts"
-import { type ClientFrame, POSITION, type RowOp, type ServerFrame } from "../wire/frames.ts"
+import {
+  type ClientFrame,
+  POSITION,
+  PROTOCOL_VERSION,
+  type ReadErrorCode,
+  type RowOp,
+  type ServerFrame,
+} from "../wire/frames.ts"
 
 /** Minimal structural socket — satisfied by both browser WebSocket and a
  *  workerd accepted client socket, avoiding the DOM-vs-workers type clash. */
@@ -41,6 +51,10 @@ export interface SubHandler {
    *  not reached its first terminal, so it resubscribes without `since` and the
    *  snapshot that follows replaces whatever part of the first one arrived. */
   onRestart?(): void
+  /** The subscription has ended: the server refused it, it had no answer in
+   *  time, or the transport ended. It is no longer registered. Called at most
+   *  once, and never from inside `subscribe()`. */
+  onError(error: Error): void
 }
 
 /** The transport surface `doCollectionOptions` consumes — structural, so the
@@ -52,7 +66,8 @@ export interface Transport<Api = unknown> {
   /** phantom — carries `Api` through the structural interface so inference at
    *  `doCollectionOptions` recovers it (never `unknown`). */
   readonly __api?: Api
-  connect(): Promise<void>
+  /** Register a live read. Everything about it, failure included, reaches the
+   *  handler. */
   subscribe(
     subId: string,
     collection: string,
@@ -61,10 +76,12 @@ export interface Transport<Api = unknown> {
     orderBy?: unknown,
     limit?: number,
     since?: string,
-  ): Promise<void>
+  ): void
   unsubscribe(subId: string): void
   sendMut(frame: Extract<ClientFrame, { t: "mut" }>): Promise<{ result?: unknown }>
-  fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>>
+  /** One page of rows. Its time limit counts from `askedAt` (default: now), so a
+   *  request that first waited for something else has one limit in all. */
+  fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt?: number): Promise<Array<unknown>>
   close(): void
   readonly appliedCursor: string
   /** True once this transport has established a stream position of its own —
@@ -85,6 +102,9 @@ export interface Transport<Api = unknown> {
  *  constant changes with an ADR note. Mirrors the server's ADR-0012 default. */
 const MAX_FRAME_BYTES = 1_048_576
 
+const tooLarge = (bytes: number): string =>
+  `frame too large (${bytes} bytes > the ${MAX_FRAME_BYTES}-byte inbound WebSocket edge cap)`
+
 /** The largest position the server accepts as a `since`: 19 digits, the length
  *  of SQLite's largest INTEGER. The server drops a `since` past it with no
  *  reply (ADR-0012 amendment 2026-11-17), so a cursor past it is refused here. */
@@ -100,81 +120,72 @@ export class MutationRejectedError extends Error {
   }
 }
 
-/** Thrown by `connect()` — and so by any `await connect()` in `subscribe` /
- *  `sendMut` / `fetch` — when the transport was closed while a dial was in
- *  flight and was NOT revived by a later `connect()`. `connect()` never
- *  resolves having adopted no socket (issue #37): it re-dials when revived, or
- *  rejects with this typed, catchable error so a collection fails its ready
- *  gate loud (do-collection routes it to `fail`) instead of resolving a
- *  silently-empty collection or floating an unhandled rejection. The default
- *  `open()` also rejects with it when `close()` aborts an in-flight handshake
- *  (issue #38 / ADR-0020). */
+/** The server could not serve a read. The detail is in the server's log. */
+export class ReadRejectedError extends Error {
+  constructor(readonly code: ReadErrorCode) {
+    super(`the server refused the read: ${code}`)
+    this.name = "ReadRejectedError"
+  }
+}
+
+/** The transport has ended for good: `close()`, a denial from the server, a
+ *  reconnect policy that gave up, or a server that speaks another protocol
+ *  version. Every pending read and write settled when it ended, and every later
+ *  one gets this error. `cause` holds what ended it. */
 export class TransportClosedError extends Error {
-  constructor(message = "transport closed during connect") {
-    super(message)
+  constructor(message = "transport closed", options?: { cause?: unknown }) {
+    super(message, options)
     this.name = "TransportClosedError"
   }
 }
 
-/** Settles an in-flight `mut`/`call` whose socket dropped UNEXPECTEDLY before the
- *  server's `committed`/`rejected` receipt arrived — the outcome is genuinely
- *  unknown to the client (issue #39 / ADR-0021). Distinct from every other
- *  settlement so an app can hold its optimistic overlay instead of flashing a
- *  rollback of a write the server may already have committed:
- *
- *  - not a `MutationRejectedError` — the server did NOT reject it;
- *  - not the generic `Error("confirmation timeout: …")` — the socket died, it
- *    did not stay open and go quiet;
- *  - not a `TransportClosedError` — that is a `connect()`-time failure, not a
- *    settled-in-flight mutation.
- *
- *  It is a FALLBACK: when the transport reconnects (subscriptions active,
- *  non-terminal close) it first replays each in-flight txId through the server's
- *  dedup table, so the TRUE outcome (`committed`/`rejected`) wins whenever it
- *  arrives within the parked window. This error surfaces only when no reconnect
- *  can resolve it (terminal 4xxx close, no active subscriptions) or the replay
- *  does not answer before the parked timeout. The type is the contract: an app
- *  catches it to keep the overlay pending until resubscribe converges the row. */
+/** A write was sent and its outcome is not known: no receipt came in time, the
+ *  transport ended, or the server's log is no longer the one it was sent to. The
+ *  server may have applied it. An app can catch this to keep showing the write as
+ *  pending until the rows converge, where a `MutationRejectedError` is a no. */
 export class ConnectionLostError extends Error {
   constructor(
     message = "connection lost before the server's receipt arrived; outcome unknown",
     readonly txId?: string,
+    options?: { cause?: unknown },
   ) {
-    super(message)
+    super(message, options)
     this.name = "ConnectionLostError"
+  }
+}
+
+/** A socket closed. Carries what the close event said. */
+class SocketClosedError extends Error {
+  constructor(
+    readonly code?: number,
+    readonly reason?: string,
+  ) {
+    super(`socket closed (code ${code ?? "none"}${reason ? `: ${reason}` : ""})`)
   }
 }
 
 /** Reconnect delay policy (ADR-0016). Called once per reconnect attempt with
  *  the 1-based attempt number (back to 1 only after a connection has stayed
- *  open 5 s, or after a terminal stop or close()) and,
- *  when the drop came from a socket close, that close's code/reason (a failed
- *  `open()` has no close frame, so both are undefined). Return the delay in ms
- *  before the next attempt, or `null` to stop reconnecting (terminal — the
- *  transport surfaces it via `onClosed`). */
+ *  open 5 s) and, when the drop came from a socket close, that close's
+ *  code/reason (a failed `open()` has no close frame, so both are undefined).
+ *  Return the delay in ms before the next attempt, or `null` to end the
+ *  transport. Not asked about a denial (a close code from 4000 to 4999), which
+ *  always ends the transport, nor about a dial made on demand during a backoff. */
 export type ReconnectDelayFn = (attempt: number, closeCode?: number, closeReason?: string) => number | null
 
 /** How long a connection must stay open before its loss resets the attempt
  *  counter (ADR-0016 §3, amendment 2026-11-17). A successful open is not proof
  *  of health: a server that accepts and then closes would otherwise hold every
  *  client at attempt 1 forever. The faults this guards against close within
- *  the first round trips; 5 s is the default confirmation timeout, so a socket
- *  that outlived it got past the work it was sent at open. Kept apart from
- *  `timeoutMs`, which apps tune for other reasons. Compared when the socket
- *  goes away: no timer. */
+ *  the first round trips, or leave a catch-up unanswered. Kept apart from `timeoutMs`, which apps tune for other
+ *  reasons. Compared when the socket goes away: no timer. */
 const HEALTHY_OPEN_MS = 5_000
 
-/** The default reconnect policy: capped exponential backoff with full jitter —
- *  a uniform delay in [0, min(cap, base·2^(attempt−1))], cap 30 s (never below
- *  the base) — and application close codes (4000-4999) are terminal: the
- *  server closed deliberately (e.g. an accept-then-close 4403 auth rejection),
- *  so retrying cannot succeed. */
+/** The default pacing: capped exponential backoff with full jitter — a uniform
+ *  delay in [0, min(cap, base·2^(attempt−1))], cap 30 s (never below the base). */
 export function defaultReconnectDelay(baseMs: number, capMs = 30_000): ReconnectDelayFn {
   const cap = Math.max(capMs, baseMs)
-  return (attempt, closeCode) => {
-    if (closeCode !== undefined && closeCode >= 4000 && closeCode <= 4999) return null
-    return Math.random() * Math.min(cap, baseMs * 2 ** (attempt - 1))
-  }
+  return (attempt) => Math.random() * Math.min(cap, baseMs * 2 ** (attempt - 1))
 }
 
 export interface TransportOptions {
@@ -182,26 +193,25 @@ export interface TransportOptions {
   /** Returns a CONNECTED socket. Default opens `new WebSocket(url)` and resolves
    *  on its `open` event. Tests/other runtimes inject a ready socket.
    *
-   *  The optional `AbortSignal` is aborted by `close()` when the handshake is
-   *  still in flight (issue #38 / ADR-0020): an `open` that honours it must
-   *  close its in-flight socket and reject, so a still-CONNECTING socket is
-   *  never leaked — including a handshake that never resolves on its own.
-   *  Ignoring the signal stays backward-compatible (the transport still
-   *  discards and closes the socket if `open()` ever resolves), but a
-   *  never-resolving handshake then leaks; custom openers SHOULD honour it. */
+   *  It runs for every dial, so it is the place to refresh a token. The
+   *  `AbortSignal` is aborted when the dial is over before `open` resolved
+   *  (`close()`, or the time limit): close the socket then, or one that is still
+   *  connecting leaks. A socket that arrives late anyway is closed. */
   open?: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
-  /** Confirmation/await timeout in ms. */
+  /** The time limit in ms for a dial with its hello, a first read, a page and a
+   *  write. Each counts from the moment it was asked for, retries included, and
+   *  is never restarted. Default 10 000. Raise it for a large eager collection. */
   timeoutMs?: number
   /** Reconnect pacing. A number is the base delay (ms) for the default
    *  jittered-backoff policy (`defaultReconnectDelay`) — the attempt-1 jitter
-   *  ceiling. A function is the full policy; return `null` to stop
-   *  reconnecting. Default: `defaultReconnectDelay(250)`. A truly fixed delay
+   *  ceiling. A function is the full policy; return `null` to end the
+   *  transport. Default: `defaultReconnectDelay(250)`. A truly fixed delay
    *  is a policy too: `() => 500`. */
   reconnectDelay?: number | ReconnectDelayFn
-  /** Called when an unexpected drop is TERMINAL — the policy returned `null`
-   *  (default: any 4000-4999 application close, e.g. an auth rejection) — so
-   *  the app can tell "re-auth needed" from a transient blip the transport is
-   *  still retrying. Never called for an intentional `close()`. */
+  /** Called when the transport ended by itself: the server denied it with a
+   *  4000-4999 close, `reconnectDelay` returned `null`, or the server speaks
+   *  another protocol version. Everything pending has settled by
+   *  then. Never called for `close()`. */
   onClosed?: (code: number | undefined, reason: string | undefined) => void
 }
 
@@ -212,16 +222,63 @@ interface SeqWaiter {
   timer: ReturnType<typeof setTimeout>
 }
 
-interface TxWaiter {
-  resolve: (r: { result?: unknown }) => void
-  reject: (e: Error) => void
-  timer: ReturnType<typeof setTimeout>
-  /** The encoded frame, retained so an unexpected close can replay it through the
-   *  server's dedup table on reconnect (issue #39 / ADR-0021). */
+interface Subscription {
+  handler: SubHandler
+  frame: Extract<ClientFrame, { t: "sub" }>
+  /** Sent on some socket, so rows may have arrived. */
+  sent: boolean
+  /** The sub reached its first terminal (`snap-end`, or its own catch-up
+   *  `uptodate`). Only such a sub may resume from the shared cursor: the cursor
+   *  says nothing about rows a sub never received — other subs may have advanced
+   *  it. Until then a sub given an explicit `since` (SSR hydration) resumes from
+   *  THAT, and any other restarts from a snapshot. */
+  bootstrapped: boolean
+  /** Runs while this sub waits for a terminal: a first read from its
+   *  registration, a live one from the first socket that opened after a drop.
+   *  Later sockets do not restart it. */
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+interface Page {
   frame: Uint8Array
-  /** True once an unexpected close has swapped this waiter's generic-timeout timer
-   *  for the bounded ConnectionLostError timer and marked it for replay-on-reconnect. */
-  parked: boolean
+  resolve: (rows: Array<unknown>) => void
+  reject: (e: unknown) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface Write {
+  frame: Uint8Array
+  resolve: (r: { result?: unknown }) => void
+  reject: (e: unknown) => void
+  timer: ReturnType<typeof setTimeout>
+  /** The log it was first sent to; null while unsent. The server's dedup of the
+   *  txId lives in that log, so a resend is safe there and nowhere else. */
+  logId: string | null
+}
+
+/** Remove a pending entry and stop its clock. */
+function take<T extends { timer: ReturnType<typeof setTimeout> | null }>(map: Map<string, T>, id: string): T | undefined {
+  const entry = map.get(id)
+  if (entry?.timer) clearTimeout(entry.timer)
+  map.delete(id)
+  return entry
+}
+
+function closeQuietly(ws: WebSocketLike | null): void {
+  try {
+    ws?.close()
+  } catch {
+    /* already closed */
+  }
+}
+
+/** Run a handler callback that must not stop the others from being told. */
+function guarded(fn: () => void): void {
+  try {
+    fn()
+  } catch (e) {
+    console.error("tanstack-durable-object-sync: a subscription handler threw", e)
+  }
 }
 
 // --- Typed-command projection over the schema Api (`typeof schema`) ---------
@@ -248,67 +305,40 @@ export class WebSocketTransport<Api = unknown> {
    *  one DO is not assignable where another DO's schema is expected. `declare`
    *  keeps it type-only — no runtime field. */
   declare readonly __api?: Api
+  /** The current socket: open, and both sides have said hello. */
   private ws: WebSocketLike | null = null
-  private connectPromise: Promise<void> | null = null
+  /** The log on the other end of `ws`. */
+  private logId = ""
+  /** The one dial in flight, and what aborts it. */
+  private dialing: Promise<void> | null = null
+  private abort: AbortController | null = null
+  /** Why the transport is over. Final. */
+  private ended: TransportClosedError | null = null
   private readonly codec = createFrameCodec()
   private readonly timeoutMs: number
   private readonly open: (signal?: AbortSignal) => WebSocketLike | Promise<WebSocketLike>
-  /** The in-flight handshake's abort controller, so close() can tear down a
-   *  socket whose open() has not yet resolved (issue #38 / ADR-0020). Null
-   *  whenever no dial is parked on `await open()`. */
-  private openAbort: AbortController | null = null
 
-  /** `bootstrapped`: the sub reached its first terminal (`snap-end`, or its own
-   *  catch-up `uptodate`). Only a bootstrapped sub may resume from the shared
-   *  cursor: the cursor says nothing about rows a sub never received — other
-   *  subs may have advanced it. Until then a sub given an explicit `since`
-   *  (SSR hydration) resumes from THAT, and any other restarts from a snapshot. */
-  private readonly handlers = new Map<
-    string,
-    {
-      handler: SubHandler
-      collection: string
-      where?: unknown
-      orderBy?: unknown
-      limit?: number
-      since?: string
-      bootstrapped: boolean
-    }
-  >()
+  /** Everything pending, by id. `install` sends it all. */
+  private readonly subs = new Map<string, Subscription>()
+  private readonly writes = new Map<string, Write>()
+  private readonly pages = new Map<string, Page>()
+
   private appliedSeq = 0n
   private readonly seqWaiters: Array<SeqWaiter> = []
-  private readonly pendingTx = new Map<string, TxWaiter>()
-  private readonly pendingFetches = new Map<
-    string,
-    { resolve: (rows: Array<unknown>) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
-  >()
-  /** Suppresses auto-reconnect after an intentional close(). */
-  private intentionallyClosed = false
-  /** True while reconnecting, so connect() resubscribes on success. */
-  private reconnecting = false
   private readonly reconnectDelay: ReconnectDelayFn
   private readonly onClosed?: (code: number | undefined, reason: string | undefined) => void
   /** Consecutive reconnect attempts since the last connection that stayed
-   *  open `HEALTHY_OPEN_MS`, or since a terminal stop or close(); the 1-based
-   *  value passed to the policy. */
+   *  open `HEALTHY_OPEN_MS`; the 1-based value passed to the policy. */
   private reconnectAttempt = 0
-  /** When the current socket was installed; judged by `resetBackoffIfHealthy`. */
+  /** When the current socket was installed. */
   private wsOpenedAt = 0
-  /** The one pending reconnect timer, so a successful open, a terminal stop,
-   *  or close() can cancel it — a stale timer from an earlier transient drop
-   *  must never fire a further attempt after any of those. */
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  /** Bumped by close(). A connect() body captures it before awaiting open();
-   *  a mismatch after the await means close() ran mid-flight — the resolved
-   *  socket must be discarded, not installed. (close() can cancel the pending
-   *  timer, but not a connect() body already parked on a slow open() — without
-   *  this, that body resurrects a live, resubscribed socket after teardown.
-   *  An epoch rather than checking intentionallyClosed, because an explicit
-   *  connect() AFTER close() is allowed and must still install its socket.) */
-  private closeEpoch = 0
+  /** The one backoff timer. */
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+  /** What the last lost socket or failed dial said: the cause of a time limit. */
+  private lastFailure: unknown
 
   constructor(opts: TransportOptions) {
-    this.timeoutMs = opts.timeoutMs ?? 5000
+    this.timeoutMs = opts.timeoutMs ?? 10_000
     this.reconnectDelay =
       typeof opts.reconnectDelay === "function" ? opts.reconnectDelay : defaultReconnectDelay(opts.reconnectDelay ?? 250)
     this.onClosed = opts.onClosed
@@ -318,14 +348,7 @@ export class WebSocketTransport<Api = unknown> {
         new Promise<WebSocketLike>((resolve, reject) => {
           const ws = new (globalThis as unknown as { WebSocket: new (u: string) => WebSocketLike }).WebSocket(opts.url)
           const onAbort = (): void => {
-            // close() landed mid-handshake: abort the still-CONNECTING socket so
-            // it is never leaked in CONNECTING forever (issue #38), and reject
-            // typed so the parked connect() unwinds instead of hanging.
-            try {
-              ws.close()
-            } catch {
-              /* already dead */
-            }
+            closeQuietly(ws)
             reject(new TransportClosedError())
           }
           if (signal) {
@@ -371,7 +394,7 @@ export class WebSocketTransport<Api = unknown> {
     if (c >= this.appliedSeq && this.appliedSeq !== 0n) return // never grow the claim
     const wasLive = this.appliedSeq !== 0n && this.ws !== null
     this.appliedSeq = c
-    if (wasLive && this.handlers.size > 0) {
+    if (wasLive && this.subs.size > 0) {
       // A live regress cannot replay on the SAME socket: boundary frames the
       // server already sent (full duplex) would dispatch after the regress
       // and re-advance the cursor past the repair window — then a drop
@@ -379,325 +402,201 @@ export class WebSocketTransport<Api = unknown> {
       // forever. Force a reconnect instead: the old socket stops speaking for
       // the stream (message dispatch is identity-guarded), and the FRESH
       // socket resubscribes from the seed — clean ordering, replay guaranteed.
-      this.forceReconnect()
+      // Voluntary, not a failure: no backoff, and the policy has no say.
+      this.detach(new Error("reconnecting to replay a late hydration chunk"))
+      void this.dial()
     }
   }
 
-  /** Abandon the current socket and reconnect NOW. A cursor-regress reconnect
-   *  is voluntary — not a network failure — so it bypasses the backoff policy
-   *  (no attempt consumed, no delay, and a custom policy cannot declare it
-   *  terminal) but still runs the resubscribe path. A failed open falls back
-   *  into the normal policy-driven retry via connect()'s failure path. */
-  private forceReconnect(): void {
-    const old = this.ws
-    // The abandoned socket never reaches the close handler, so judge it here.
-    if (old) this.resetBackoffIfHealthy()
-    this.ws = null // the identity guards now ignore the old socket entirely
-    this.connectPromise = null
-    try {
-      old?.close()
-    } catch {
-      /* already dead; the reconnect proceeds regardless */
-    }
-    this.reconnecting = true
-    this.clearReconnectTimer()
-    void this.connect().catch(() => {
-      /* retries route through connect()'s failure path (policy-driven) */
-    })
-  }
-
+  /** Resolves once a socket is open and both sides have said hello. Dials now,
+   *  also in the middle of a backoff. Rejects if that dial fails, or if the
+   *  transport has ended. Reads and writes dial by themselves. */
   async connect(): Promise<void> {
+    if (this.ended) throw this.ended
     if (this.ws) return
-    if (this.connectPromise) return this.connectPromise
-    // Dialing is the clearest statement of intent to be connected: clear the
-    // intentional-close latch so a transport revived after close() (connection
-    // pools do this) auto-reconnects on a later drop AND delivers onClosed
-    // again (issue #37). This is orthogonal to the close-epoch guard below,
-    // which still discards any socket opened before THIS dial's close.
-    this.intentionallyClosed = false
-    const p = (async (): Promise<void> => {
-      const epoch = this.closeEpoch
-      const controller = new AbortController()
-      this.openAbort = controller
-      let ws: WebSocketLike
-      try {
-        ws = await this.open(controller.signal)
-      } finally {
-        // Release our handle the instant open() settles — before the epoch
-        // check / install — so a close() during install-processing never aborts
-        // the socket we are about to adopt (it bumps closeEpoch instead).
-        if (this.openAbort === controller) this.openAbort = null
-      }
-      if (epoch !== this.closeEpoch) {
-        // close() ran while open() was in flight: the transport was torn down.
-        // Discard the orphan instead of installing it — it must never speak for
-        // the stream.
-        try {
-          ws.close()
-        } catch {
-          /* ignore */
-        }
-        // connect() must never RESOLVE disconnected (issue #37). If the
-        // transport was closed and stays closed, reject typed. If a later
-        // connect() revived it (the latch is clear), defer to whichever dial
-        // now owns the transport so our awaiters ride the socket it installs.
-        if (this.intentionallyClosed) throw new TransportClosedError()
-        return this.connect()
-      }
-      // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
-      // binary frames arrive as ArrayBuffer (workerd already does). Without this
-      // no frame decodes, and each one would drop the socket.
-      try {
-        ;(ws as { binaryType?: string }).binaryType = "arraybuffer"
-      } catch {
-        /* some socket impls don't expose binaryType */
-      }
-      ws.addEventListener("message", (ev) => {
-        // Only the CURRENT socket speaks for the STREAM. An abandoned socket
-        // (forceReconnect regress, a superseded reconnect) can still deliver
-        // queued frames — applying its stream frames, or worse advancing the
-        // cursor on them, would claim positions the fresh socket's replay is
-        // about to own (ADR-0011 D3). Dropped stream frames are re-covered by
-        // the resubscribe catch-up from the applied cursor, idempotently.
-        // Mutation receipts (`committed`/`rejected`) are NOT re-covered by any
-        // replay, so a stale socket may still settle those waiters — it just
-        // never advances the cursor (codex review: a committed mutation must not
-        // be reported as timed out because a late hydration chunk forced a
-        // reconnect first). A `page` is a snapshot, not an outcome: the fresh
-        // socket's replay may already have deleted a row it carries, so a stale
-        // page FAILS its fetch rather than resurrect that row (ADR-0023).
-        this.onMessage(ev.data, ws)
-      })
-      ws.addEventListener("close", (ev) => {
-        const { code, reason } = ev as { code?: number; reason?: string }
-        this.onDrop(ws, code, reason)
-      })
-      this.ws = ws
-      this.wsOpenedAt = Date.now()
-      // A successful open supersedes any pending timer (a demand-driven connect
-      // beat it). It does NOT reset the backoff: resetBackoffIfHealthy does,
-      // when this socket goes away after proving healthy (ADR-0016 §3).
-      this.clearReconnectTimer()
-      // On a reconnect, re-establish every subscription from our single applied
-      // cursor so the server serves a windowed catch-up rather than a snapshot.
-      if (this.reconnecting) {
-        this.reconnecting = false
-        this.resubscribeAll()
-        // Replay any in-flight mut/call parked by the drop, so the dedup table
-        // answers each with its true recorded outcome (issue #39 / ADR-0021).
-        this.resendParkedTx()
-      }
-    })()
-    this.connectPromise = p
-    // A socket that never OPENED fires no close event, so the close-handler
-    // recovery path (above) can't run. Clear the cached rejection so the next
-    // connect() starts fresh, and re-arm the timer while subscriptions are
-    // live — otherwise one unreachable attempt wedges the transport forever.
-    // Only the dial that still OWNS connectPromise drives recovery: a superseded
-    // dial (a revived transport's earlier attempt that re-dialed via the epoch
-    // branch above) must not null a newer attempt's promise or double-schedule
-    // its reconnect — that newer attempt owns its own recovery.
-    p.catch(() => {
-      if (this.connectPromise !== p) return
-      this.connectPromise = null
-      if (!this.intentionallyClosed && this.handlers.size > 0) {
-        // A socket that never opened has no close frame — the policy sees an
-        // undefined code (backoff, under the default).
-        this.scheduleReconnect()
-      }
+    await this.dial().catch((e: unknown) => {
+      if (!this.ended) throw e
+    })
+    if (this.ended) throw this.ended
+  }
+
+  private dial(): Promise<void> {
+    if (this.dialing) return this.dialing
+    const abort = (this.abort = new AbortController())
+    const timer = setTimeout(() => abort.abort(new Error(`no hello from the server within ${this.timeoutMs} ms`)), this.timeoutMs)
+    const p = this.handshake(abort.signal).finally(() => clearTimeout(timer))
+    this.dialing = p
+    p.catch((e: unknown) => {
+      if (this.ended) return
+      this.dialing = null
+      this.retry(e)
+      // Never sent, so the outcome is known: tell the caller now.
+      for (const [txId, w] of this.writes) if (w.logId === null) take(this.writes, txId)!.reject(e)
+      for (const id of this.pages.keys()) take(this.pages, id)!.reject(e)
     })
     return p
   }
 
-  /** `ws` stopped speaking for the stream without a close(): detach it, then
-   *  reconnect or settle what was in flight. */
-  private onDrop(ws: WebSocketLike, code?: number, reason?: string): void {
-    // Only the CURRENT socket's close may detach/reconnect. A stale
-    // socket's late close (delivered after close()+connect() installed a
-    // fresh socket) must not null the live connection (codex review).
-    if (this.ws !== ws) return
+  /** Open a socket, exchange hellos and install it. The signal ends the wait. */
+  private handshake(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let socket: WebSocketLike | null = null
+      let waiting = true
+      const fail = (e: unknown): void => {
+        waiting = false
+        closeQuietly(socket)
+        reject(e)
+      }
+      signal.addEventListener("abort", () => fail(signal.reason), { once: true })
+      const adopt = (ws: WebSocketLike): void => {
+        socket = ws
+        if (!waiting) return closeQuietly(ws)
+        // The server can be reached, so from here on a live sub that stays without
+        // its catch-up is stale without a sign.
+        for (const [subId, sub] of this.subs) this.startLimit(subId, sub)
+        // Browsers default WebSocket.binaryType to "blob"; force "arraybuffer" so
+        // binary frames arrive as ArrayBuffer (workerd already does). Without this
+        // no frame decodes, and each one would drop the socket.
+        try {
+          ;(ws as { binaryType?: string }).binaryType = "arraybuffer"
+        } catch {
+          /* some socket impls don't expose binaryType */
+        }
+        // Only the CURRENT socket speaks for the stream: once detached, its queued
+        // frames and its late close are ignored.
+        ws.addEventListener("message", (ev) => {
+          // Every frame is binary. A text message is the app's own, such as the
+          // object's "pong" to a keepalive "ping" sent by a custom `open`.
+          if (typeof ev.data === "string") return
+          if (!waiting) {
+            if (this.ws === ws) this.onMessage(ev.data)
+            return
+          }
+          const hello = this.decode(ev.data)
+          if (hello?.t !== "hello" || hello.v !== PROTOCOL_VERSION) {
+            const theirs = hello?.t === "hello" ? `version ${hello.v}` : "another protocol"
+            const message = `the server speaks ${theirs}, this client speaks version ${PROTOCOL_VERSION}`
+            fail(new Error(message))
+            return this.end(new TransportClosedError(message), () => this.onClosed?.(undefined, message))
+          }
+          waiting = false
+          this.install(ws, hello.logId)
+          resolve()
+        })
+        ws.addEventListener("close", (ev) => {
+          const { code, reason } = ev as { code?: number; reason?: string }
+          const closed = new SocketClosedError(code, reason)
+          if (waiting) fail(closed)
+          else if (this.ws === ws) this.lost(closed)
+        })
+        ws.send(this.codec.encode({ t: "hello", v: PROTOCOL_VERSION }))
+      }
+      void (async () => adopt(await this.open(signal)))().catch(fail)
+    })
+  }
+
+  /** Adopt a socket and send everything pending on it: the one place where a new
+   *  socket gets its subscriptions, in the order they were registered. */
+  private install(ws: WebSocketLike, logId: string): void {
+    this.ws = ws
+    this.logId = logId
+    this.dialing = null
+    this.wsOpenedAt = Date.now()
+    this.lastFailure = undefined
+    this.clearRetryTimer()
+    // A sub added by a handler from here on is sent by `subscribe`, so iterate copies.
+    for (const [subId, sub] of [...this.subs]) {
+      if (sub.sent && !sub.bootstrapped && sub.frame.since === undefined) guarded(() => sub.handler.onRestart?.())
+      if (this.ws !== ws) return
+      if (this.subs.get(subId) !== sub) continue
+      this.sendSub(sub)
+    }
+    for (const [txId, w] of [...this.writes]) if (this.ws === ws) this.sendWrite(txId, w)
+    for (const page of this.pages.values()) if (this.ws === ws) this.send(page.frame)
+  }
+
+  /** The current socket is gone, unexpectedly. */
+  private lost(cause: unknown): void {
+    if (!this.ws) return
+    this.detach(cause)
+    this.retry(cause)
+  }
+
+  /** Let go of the current socket. Subscriptions and sent writes stay, for the
+   *  next one. A page does not: it was read at a position the next socket's
+   *  catch-up may pass, so its reader asks again. */
+  private detach(cause: unknown): void {
+    const ws = this.ws
     this.ws = null
-    this.connectPromise = null
-    if (this.intentionallyClosed) return // close() owns pendingTx teardown
-    this.resetBackoffIfHealthy()
-    // Auto-reconnect on an unexpected drop while subscriptions are active.
-    if (this.handlers.size > 0) {
-      // Hold in-flight mut/call for dedup replay on reconnect (issue #39)
-      // BEFORE scheduling — a terminal policy then fails them typed below.
-      this.parkPendingForReplay()
-      this.scheduleReconnect(code, reason)
-    } else {
-      // No subscriptions → ADR-0016 does not reconnect, so no replay can ever
-      // learn the outcome: settle the in-flight mut/call now, typed (issue #39).
-      this.failPendingConnectionLost()
+    closeQuietly(ws)
+    const silent = [...this.subs.values()].some((sub) => sub.bootstrapped && sub.timer !== null)
+    if (!silent && Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
+    for (const id of this.pages.keys()) {
+      take(this.pages, id)!.reject(new Error(`connection lost before the page arrived: ${id}`, { cause }))
     }
   }
 
-  /** Consult the policy and either arm the next reconnect attempt or stop. */
-  private scheduleReconnect(closeCode?: number, closeReason?: string): void {
-    // The flag is set at SCHEDULING time, not in the timer: a demand-driven
-    // connect() (a mutation inside the reconnect window) may establish the
-    // fresh socket first, and it must run the resubscribe path too — or every
-    // subscription is silently dead on the new socket and the late timer
-    // wedges the flag (pre-existing bug, found in the ADR-0011 grill). It is
-    // also set on a TERMINAL close, so an app-driven connect() after e.g.
-    // re-auth still resubscribes from the cursor.
-    this.reconnecting = true
-    // At most one pending attempt: a newer drop supersedes an older timer.
-    this.clearReconnectTimer()
-    const delay = this.reconnectDelay(++this.reconnectAttempt, closeCode, closeReason)
-    if (delay === null) {
-      // Terminal (default: application close 4000-4999, e.g. an
-      // accept-then-close auth rejection): retrying cannot help — surface the
-      // close to the app instead of looping against the DO.
-      this.onClosed?.(closeCode, closeReason)
-      // This run of retries is over. An app-driven connect() (e.g. after
-      // re-auth) starts a new one with the policy's full budget.
-      this.reconnectAttempt = 0
-      // No reconnect will ever replay these — settle in-flight mut/call typed now
-      // rather than let the parked timer wait out timeoutMs (issue #39).
-      this.failPendingConnectionLost()
-      return
+  /** Dial again after the policy's delay, or end. */
+  private retry(cause: unknown): void {
+    this.lastFailure = cause
+    const { code, reason } = cause instanceof SocketClosedError ? cause : {}
+    let delay: number | null = null
+    // The server closed on purpose (4403 for a user it denies): trying again
+    // cannot help, whatever the policy would say.
+    const denied = code !== undefined && code >= 4000 && code <= 4999
+    if (!denied) {
+      // A dial made on demand during the backoff failed: the wait goes on.
+      if (this.retryTimer !== null) return
+      try {
+        delay = this.reconnectDelay(++this.reconnectAttempt, code, reason)
+      } catch (e) {
+        cause = e
+      }
     }
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null
-      void this.connect().catch(() => {
-        /* next attempt retries via the connect-failure path above */
-      })
+    if (delay === null) {
+      const why = cause instanceof Error ? cause.message : String(cause)
+      return this.end(new TransportClosedError(`transport ended: ${why}`, { cause }), () => this.onClosed?.(code, reason))
+    }
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (this.subs.size + this.writes.size + this.pages.size > 0) void this.dial()
     }, delay)
   }
 
-  /** Only a connection that stayed open `HEALTHY_OPEN_MS` resets the backoff
-   *  (ADR-0016 §3, amendment 2026-11-17). Called when the current socket goes
-   *  away unexpectedly, with or without subscriptions; one that went young
-   *  leaves the count as it is, however far it got. */
-  private resetBackoffIfHealthy(): void {
-    if (Date.now() - this.wsOpenedAt >= HEALTHY_OPEN_MS) this.reconnectAttempt = 0
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    this.retryTimer = null
   }
 
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
-    }
-  }
-
-  /** Re-send a `sub` for every registered subscription. A bootstrapped sub
-   *  carries `since` (catch-up from the cursor). One that never reached its
-   *  first terminal must not: the shared cursor may have been advanced by other
-   *  subs, and a catch-up from it would skip changes it never received — its
-   *  load would never settle. An explicit catch-up resumes from its own `since`
-   *  (replaying a catch-up is idempotent); any other restarts from a snapshot. */
-  private resubscribeAll(): void {
-    const cursor = this.appliedCursor
-    for (const [subId, entry] of this.handlers) {
-      if (!entry.bootstrapped && entry.since === undefined) entry.handler.onRestart?.()
-      // A late hydration chunk may have REGRESSED the cursor below a pending
-      // catch-up's own `since` (seedCursor): then the lower one is the resume
-      // point, so the replay re-covers the clobbered window.
-      const since = entry.bootstrapped
-        ? cursor
-        : entry.since !== undefined && this.appliedSeq > 0n && this.appliedSeq < BigInt(entry.since)
-          ? cursor
-          : entry.since
-      this.sendFrame({
-        t: "sub",
-        subId,
-        collection: entry.collection,
-        where: entry.where,
-        orderBy: entry.orderBy,
-        limit: entry.limit,
-        since,
-      })
-    }
-  }
-
-  /** Re-send every parked mut/call frame after a reconnect so the server's dedup
-   *  table answers each replayed txId with its recorded outcome — the
-   *  reconciliation half of issue #39 (ADR-0021). A txId the server never saw
-   *  (dropped before it was received) simply executes now; either way the parked
-   *  waiter settles with the TRUE outcome instead of a spurious rollback. Replay
-   *  stays inside the dedup window: the parked timer bounds the hold to timeoutMs
-   *  (≪ dedupRetentionMs), so a resend only fires while the recorded outcome is
-   *  still present. Runs on the FRESH socket (this.ws already installed). */
-  private resendParkedTx(): void {
-    if (!this.ws) return
-    for (const [, w] of this.pendingTx) {
-      if (!w.parked) continue
-      try {
-        this.sendRaw(w.frame)
-      } catch {
-        /* socket died again mid-resend; the parked timer still bounds the wait */
-      }
-    }
-  }
-
-  /** An unexpected close with a reconnect pending: HOLD each in-flight mut/call
-   *  for dedup replay rather than let its confirmation timeout fire a spurious
-   *  rollback of a write the server may already have committed (issue #39). Swap
-   *  the generic-timeout timer for a bounded ConnectionLostError timer so the wait
-   *  can't outlast timeoutMs — if the reconnect+replay answers first the true
-   *  outcome wins; otherwise the app gets the typed unknown-outcome error, never a
-   *  plain timeout. Already-parked waiters keep the first drop's bounded timer, so
-   *  a flapping connection can't extend the hold past timeoutMs from the first drop. */
-  private parkPendingForReplay(): void {
-    for (const [txId, w] of this.pendingTx) {
-      if (w.parked) continue
-      clearTimeout(w.timer)
-      w.parked = true
-      w.timer = setTimeout(() => {
-        this.pendingTx.delete(txId)
-        w.reject(new ConnectionLostError(`connection lost before receipt: txId=${txId}`, txId))
-      }, this.timeoutMs)
-    }
-  }
-
-  /** Settle every in-flight mut/call with the typed unknown-outcome error — used
-   *  when no reconnect will resolve them: a terminal 4xxx close, or an unexpected
-   *  drop with no active subscriptions (ADR-0016 reconnects only for live subs). */
-  private failPendingConnectionLost(): void {
-    for (const [txId, w] of this.pendingTx) {
-      clearTimeout(w.timer)
-      w.reject(new ConnectionLostError(`connection lost before receipt: txId=${txId}`, txId))
-    }
-    this.pendingTx.clear()
-  }
-
-  close(): void {
-    this.intentionallyClosed = true
-    this.closeEpoch++
-    // Abort an in-flight handshake so a still-CONNECTING socket is closed now,
-    // not leaked until (or unless) its open() eventually resolves (issue #38).
-    // A signal-honouring open() closes its socket and rejects; the epoch guard
-    // in connect() is the backstop for one that ignores the signal.
-    this.openAbort?.abort()
-    this.openAbort = null
-    this.clearReconnectTimer()
-    this.reconnectAttempt = 0 // a revived transport starts a new run of retries
+  /** End the transport for good, and settle everything pending. */
+  private end(error: TransportClosedError, notify?: () => void): void {
+    if (this.ended) return
+    this.ended = error
+    this.clearRetryTimer()
+    this.abort?.abort(error)
+    const ws = this.ws
+    this.ws = null
+    closeQuietly(ws)
     for (const w of this.seqWaiters.splice(0)) {
       clearTimeout(w.timer)
-      w.reject(new Error("transport closed"))
+      w.reject(error)
     }
-    for (const [, w] of this.pendingTx) {
-      clearTimeout(w.timer)
-      w.reject(new Error("transport closed"))
+    for (const [txId, w] of this.writes) {
+      take(this.writes, txId)
+      w.reject(w.logId === null ? error : new ConnectionLostError(undefined, txId, { cause: error }))
     }
-    this.pendingTx.clear()
-    for (const [, w] of this.pendingFetches) {
-      clearTimeout(w.timer)
-      w.reject(new Error("transport closed"))
-    }
-    this.pendingFetches.clear()
-    try {
-      this.ws?.close()
-    } catch {
-      /* ignore */
-    }
-    this.ws = null
-    this.connectPromise = null
+    for (const id of this.pages.keys()) take(this.pages, id)!.reject(error)
+    for (const [subId, sub] of [...this.subs]) this.failSub(subId, sub, error)
+    notify?.()
   }
 
-  async subscribe(
+  /** Dispose the transport. Final: a later read or write gets
+   *  `TransportClosedError`, and a new session needs a new transport. */
+  close(): void {
+    this.end(new TransportClosedError())
+  }
+
+  subscribe(
     subId: string,
     collection: string,
     handler: SubHandler,
@@ -707,45 +606,65 @@ export class WebSocketTransport<Api = unknown> {
     /** Resume point for the FIRST sub — SSR hydration's dehydrated cursor
      *  (ADR-0011 D3). One-shot: reconnects resume from `appliedCursor`. */
     since?: string,
-  ): Promise<void> {
-    // The server drops a `since` in any other form with no reply, so the sub
-    // would wait for ever (ADR-0012 amendment 2026-11-17). Refuse it here.
-    if (since !== undefined && !POSITION.test(since)) {
-      throw new Error(
-        `since must be a position in plain decimal form (digits only, no sign or leading zero, at most 19 digits): ${JSON.stringify(since)}`,
-      )
+  ): void {
+    const sub: Subscription = {
+      handler,
+      frame: { t: "sub", subId, collection, where, orderBy, limit, since },
+      sent: false,
+      bootstrapped: false,
+      timer: null,
     }
-    this.handlers.set(subId, { handler, collection, where, orderBy, limit, since, bootstrapped: false })
-    await this.connect()
-    // Unsubscribed while the connect was in flight (its `unsub` had no socket
-    // to ride): sending now would register a ghost subscription the server
-    // persists (ADR-0019) with no local handler — dead weight against the
-    // sub cap until the socket drops (codex review).
-    if (!this.handlers.has(subId)) return
-    this.sendFrame({ t: "sub", subId, collection, where, orderBy, limit, since })
+    take(this.subs, subId)
+    this.subs.set(subId, sub)
+    this.startLimit(subId, sub)
+    const refusal = this.ended ?? this.unsendable(sub.frame)
+    if (refusal) queueMicrotask(() => this.failSub(subId, sub, refusal))
+    else if (this.ws) this.sendSub(sub)
+    else void this.dial()
   }
 
   unsubscribe(subId: string): void {
-    this.handlers.delete(subId)
-    if (this.ws) {
-      this.sendFrame({ t: "unsub", subId })
-      return
+    const sub = take(this.subs, subId)
+    if (sub?.sent && this.ws) this.send(this.codec.encode({ t: "unsub", subId }))
+  }
+
+  /** Give `sub` its time limit, unless it is running already. */
+  private startLimit(subId: string, sub: Subscription): void {
+    sub.timer ??= setTimeout(() => {
+      const error = this.timeLimit(`subscription '${subId}'`)
+      // The peer left a catch-up unanswered: whoever reads next needs another socket.
+      if (sub.bootstrapped) this.lost(error)
+      this.failSub(subId, sub, error)
+    }, this.timeoutMs)
+  }
+
+  /** The one way a subscription ends by itself. */
+  private failSub(subId: string, sub: Subscription, error: Error): void {
+    if (this.subs.get(subId) !== sub) return // its owner released it first
+    this.unsubscribe(subId)
+    guarded(() => sub.handler.onError(error))
+  }
+
+  /** Why a `sub` could never be answered, if so: it does not encode, or it is
+   *  over the inbound cap with the longest `since` it may be resent with. */
+  private unsendable(frame: Extract<ClientFrame, { t: "sub" }>): Error | null {
+    if (frame.since !== undefined && !POSITION.test(frame.since)) {
+      return new Error(
+        `since must be a position in plain decimal form (digits only, no sign or leading zero, at most 19 digits): ${JSON.stringify(frame.since)}`,
+      )
     }
-    // Disconnected/reconnecting and the LAST subscription just went away: ADR-0016
-    // does not reconnect for zero subs, so a pending reconnect has nothing to
-    // resubscribe — and it must never silently reconnect just to REPLAY a parked
-    // mut/call (that would contradict ADR-0021's no-subs fallback). Cancel a
-    // still-pending reconnect timer, clear the reconnecting flag so any handshake
-    // already in flight installs WITHOUT resubscribing or replaying, and settle the
-    // parked in-flight mut/call typed now (issue #39 / ADR-0021). A dial already
-    // parked on open() is not force-aborted here — that would entangle ADR-0020's
-    // epoch/revival machinery; at worst it installs an idle, demand-less socket
-    // (as an initial connect also can), which the app disposes via close().
-    if (this.handlers.size === 0) {
-      this.clearReconnectTimer()
-      this.reconnecting = false
-      this.failPendingConnectionLost()
+    try {
+      const bytes = this.codec.encode({ ...frame, since: String(MAX_CURSOR) }).byteLength
+      return bytes > MAX_FRAME_BYTES ? new Error(tooLarge(bytes)) : null
+    } catch (e) {
+      return e instanceof Error ? e : new Error(String(e))
     }
+  }
+
+  private timeLimit(what: string): Error {
+    const why = this.lastFailure instanceof Error ? this.lastFailure.message : "no hello from the server"
+    const state = this.ws ? "" : ` (not connected: ${why})`
+    return new Error(`${what} had no answer within ${this.timeoutMs} ms${state}`, { cause: this.lastFailure })
   }
 
   sendMut(frame: Extract<ClientFrame, { t: "mut" }>): Promise<{ result?: unknown }> {
@@ -780,15 +699,17 @@ export class WebSocketTransport<Api = unknown> {
   ) as CallProxy<Api>
 
   /** One-shot page fetch; resolves with the page's rows. No live subscription. */
-  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>): Promise<Array<unknown>> {
-    await this.connect()
+  async fetch(frame: Extract<ClientFrame, { t: "fetch" }>, askedAt = Date.now()): Promise<Array<unknown>> {
+    if (this.ended) throw this.ended
+    const id = frame.fetchId
+    if (this.pages.has(id)) throw new Error(`fetchId already in flight: ${id}`)
+    const encoded = this.codec.encode(frame)
+    if (encoded.byteLength > MAX_FRAME_BYTES) throw new Error(tooLarge(encoded.byteLength))
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingFetches.delete(frame.fetchId)
-        reject(new Error(`fetch timeout: ${frame.fetchId}`))
-      }, this.timeoutMs)
-      this.pendingFetches.set(frame.fetchId, { resolve, reject, timer })
-      this.sendFrame(frame)
+      const timer = setTimeout(() => take(this.pages, id)?.reject(this.timeLimit(`fetch '${id}'`)), askedAt + this.timeoutMs - Date.now())
+      this.pages.set(id, { frame: encoded, resolve, reject, timer })
+      if (this.ws) this.send(encoded)
+      else void this.dial()
     })
   }
 
@@ -807,143 +728,135 @@ export class WebSocketTransport<Api = unknown> {
   }
 
   private async sendAwaitingReceipt(frame: ClientFrame, txId: string): Promise<{ result?: unknown }> {
-    // Pre-send size guard (ADR-0018): the reliable half of oversize handling.
-    // Cloudflare's edge caps inbound WS messages at ~1 MiB, so an oversize
-    // frame may never reach the DO — waiting for a server rejection would just
-    // be the confirmation timeout. Reject here, typed and immediate, so the
-    // optimistic overlay rolls back promptly. Encode once; the bytes are
-    // reused for the actual send.
+    if (this.ended) throw this.ended
+    // Pre-send size guard (ADR-0018): Cloudflare's edge caps inbound WS messages
+    // at ~1 MiB, so an oversize frame may never reach the DO. Reject here, typed
+    // and immediate, so the optimistic overlay rolls back promptly.
     const encoded = this.codec.encode(frame)
     const bytes = encoded.byteLength
-    if (bytes > MAX_FRAME_BYTES) {
-      throw new MutationRejectedError(
-        `frame too large (${bytes} bytes > the ${MAX_FRAME_BYTES}-byte inbound WebSocket edge cap)`,
-        "FRAME_TOO_LARGE",
-      )
-    }
-    await this.connect()
-    // A txId identifies exactly ONE in-flight mut/call. A CONCURRENT reuse would
-    // overwrite the first waiter, then either waiter's timeout timer (deleting by
-    // key) could evict the other's entry — dropping a receipt and corrupting the
-    // parked-replay identity across a reconnect (issue #39 / ADR-0021). Reject the
-    // duplicate loud rather than corrupt state. A SEQUENTIAL retry after the first
-    // settled is fine: its entry is already gone, so this guard does not fire —
-    // exactly the retry-through-dedup the server is built to answer.
-    if (this.pendingTx.has(txId)) {
+    if (bytes > MAX_FRAME_BYTES) throw new MutationRejectedError(tooLarge(bytes), "FRAME_TOO_LARGE")
+    // A txId identifies exactly ONE in-flight mut/call: a concurrent reuse would
+    // take the first one's receipt. A sequential retry after the first settled is
+    // fine: its entry is already gone.
+    if (this.writes.has(txId)) {
       throw new MutationRejectedError(`txId already in flight: ${txId}`, "DUPLICATE_TXID")
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pendingTx.delete(txId)
-        reject(new Error(`confirmation timeout: txId=${txId}`))
+        const unsent = take(this.writes, txId)?.logId === null
+        const limit = this.timeLimit(`write '${txId}'`)
+        reject(unsent ? limit : new ConnectionLostError(`${limit.message}; outcome unknown`, txId, { cause: limit.cause }))
       }, this.timeoutMs)
-      this.pendingTx.set(txId, { resolve, reject, timer, frame: encoded, parked: false })
-      // A socket may refuse a send synchronously (workerd does for frames over
-      // its own cap). Clean up the waiter/timer before rejecting, or the stale
-      // entry lingers with an armed timeout for timeoutMs (codex review).
-      try {
-        this.sendRaw(encoded)
-      } catch (e) {
-        clearTimeout(timer)
-        this.pendingTx.delete(txId)
-        reject(e instanceof Error ? e : new Error(String(e)))
-      }
+      const w: Write = { frame: encoded, resolve, reject, timer, logId: null }
+      this.writes.set(txId, w)
+      if (this.ws) this.sendWrite(txId, w)
+      else void this.dial()
     })
   }
 
-  private sendFrame(frame: ClientFrame): void {
-    this.sendRaw(this.codec.encode(frame))
+  /** Send a write, or send it again after a drop: the server's dedup answers a
+   *  txId it has seen with the recorded outcome (ADR-0021). That record is part
+   *  of the log, so in another log the write would run a second time. */
+  private sendWrite(txId: string, w: Write): void {
+    if (w.logId !== null && w.logId !== this.logId) {
+      take(this.writes, txId)
+      return w.reject(new ConnectionLostError("the server's log changed while the write was in flight; outcome unknown", txId))
+    }
+    w.logId = this.logId
+    this.send(w.frame)
   }
 
-  private sendRaw(data: Uint8Array): void {
-    if (!this.ws) throw new Error("transport not connected")
-    this.ws.send(data)
+  /** A sub with its first terminal carries `since` (catch-up from the cursor).
+   *  One without must not: see `Subscription.bootstrapped`. An explicit catch-up
+   *  resumes from its own `since`; a late hydration chunk may have REGRESSED the
+   *  cursor below it (seedCursor), and then the lower one is the resume point. */
+  private sendSub(sub: Subscription): void {
+    const own = sub.frame.since
+    const fromCursor = sub.bootstrapped || (own !== undefined && this.appliedSeq > 0n && this.appliedSeq < BigInt(own))
+    sub.sent = true
+    this.send(this.codec.encode({ ...sub.frame, since: fromCursor ? this.appliedCursor : own }))
   }
 
-  private onMessage(data: unknown, ws: WebSocketLike): void {
-    // Every frame is binary. A text message is the app's own, such as the
-    // object's "pong" to a keepalive "ping" sent by a custom `open`.
-    if (typeof data === "string") return
-    const stale = this.ws !== ws
-    let frame: ServerFrame
+  /** A socket that cannot take a frame is lost. */
+  private send(data: Uint8Array): void {
     try {
-      frame = this.codec.decode(data as ArrayBuffer) as ServerFrame
+      this.ws!.send(data)
     } catch (e) {
-      if (stale) return
-      // A frame is lost, and a later boundary would claim it arrived. Drop the
-      // socket; the normal reconnect resumes from before the gap.
-      console.error("tanstack-durable-object-sync: undecodable frame; reconnecting", e)
-      this.onDrop(ws)
-      try {
-        ws.close()
-      } catch {
-        /* already dead */
-      }
-      return
+      this.lost(e)
+    }
+  }
+
+  private decode(data: unknown): ServerFrame | null {
+    try {
+      return this.codec.decode(data as ArrayBuffer) as ServerFrame
+    } catch {
+      return null
+    }
+  }
+
+  private onMessage(data: unknown): void {
+    const frame = this.decode(data)
+    if (!frame) {
+      // A frame is lost, and a later boundary would claim it arrived. The normal
+      // reconnect resumes from before the gap.
+      console.error("tanstack-durable-object-sync: undecodable frame; reconnecting")
+      return this.lost(new Error("undecodable frame from the server"))
     }
     switch (frame.t) {
       case "snap":
-        if (stale) return
-        this.handlers.get(frame.sub)?.handler.onSnap(frame.key, frame.row)
+        this.subs.get(frame.sub)?.handler.onSnap(frame.key, frame.row)
         return
-      case "snap-end": {
-        if (stale) return
-        const entry = this.handlers.get(frame.sub)
-        if (entry) entry.bootstrapped = true
-        entry?.handler.onSnapEnd()
+      case "snap-end":
+        this.answered(frame.sub)?.handler.onSnapEnd()
         this.advance(frame.seq)
         return
-      }
       case "d":
-        if (stale) return
-        this.handlers.get(frame.sub)?.handler.onDelta(frame.op, frame.key, frame.cols)
+        this.subs.get(frame.sub)?.handler.onDelta(frame.op, frame.key, frame.cols)
         return
       case "uptodate":
-        if (stale) return
         // A sub-scoped terminal (a catch-up's) goes to its handler alone; a
         // broadcast boundary (coalescer tick / barrier flush) goes to all.
-        if (frame.sub) {
-          const entry = this.handlers.get(frame.sub)
-          if (entry) entry.bootstrapped = true
-          entry?.handler.onUptodate(true)
-        } else for (const { handler } of this.handlers.values()) handler.onUptodate(false)
+        if (frame.sub) this.answered(frame.sub)?.handler.onUptodate(true)
+        else for (const { handler } of this.subs.values()) handler.onUptodate(false)
         this.advance(frame.seq)
         return
-      case "committed": {
-        const w = this.pendingTx.get(frame.txId)
-        if (w) {
-          clearTimeout(w.timer)
-          this.pendingTx.delete(frame.txId)
-          w.resolve({ result: frame.result })
-        }
-        if (!stale) this.advance(frame.seq)
+      case "committed":
+        take(this.writes, frame.txId)?.resolve({ result: frame.result })
+        this.advance(frame.seq)
         return
-      }
       case "rejected": {
-        const w = this.pendingTx.get(frame.txId)
-        if (w) {
-          clearTimeout(w.timer)
-          this.pendingTx.delete(frame.txId)
-          w.reject(new MutationRejectedError(frame.error.message, frame.error.code))
-        }
+        const { message, code } = frame.error
+        take(this.writes, frame.txId)?.reject(
+          code === "OUTCOME_UNKNOWN" ? new ConnectionLostError(message, frame.txId) : new MutationRejectedError(message, code),
+        )
         return
       }
-      case "page": {
-        const w = this.pendingFetches.get(frame.fetchId)
-        if (w) {
-          clearTimeout(w.timer)
-          this.pendingFetches.delete(frame.fetchId)
-          if (stale) w.reject(new Error(`fetch page from an abandoned socket: ${frame.fetchId}`))
-          else w.resolve(frame.rows)
-        }
+      case "page":
+        take(this.pages, frame.fetchId)?.resolve(frame.rows)
+        return
+      case "error": {
+        const error = new ReadRejectedError(frame.code)
+        const sub = this.subs.get(frame.id)
+        if (frame.request === "fetch") take(this.pages, frame.id)?.reject(error)
+        else if (sub) this.failSub(frame.id, sub, error)
         return
       }
       case "reset":
-        if (stale) return
-        if (frame.sub) this.handlers.get(frame.sub)?.handler.onReset()
-        else for (const { handler } of this.handlers.values()) handler.onReset()
+        if (frame.sub) this.subs.get(frame.sub)?.handler.onReset()
+        else for (const { handler } of this.subs.values()) handler.onReset()
         return
     }
+  }
+
+  /** `subId` reached a terminal of its own: its wait is over. */
+  private answered(subId: string): Subscription | undefined {
+    const sub = this.subs.get(subId)
+    if (sub) {
+      if (sub.timer) clearTimeout(sub.timer)
+      sub.timer = null
+      sub.bootstrapped = true
+    }
+    return sub
   }
 
   private advance(seq: string): void {

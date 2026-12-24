@@ -6,6 +6,7 @@ import { doCollectionOptions, type WebSocketLike, WebSocketTransport } from "../
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { TestApi } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: server-originated writes (an agent inserting a row, a webhook, a cron
 // job, a bulk seed) live outside the client mutation flow — no txId, no receipt.
@@ -53,7 +54,7 @@ async function openRawWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 

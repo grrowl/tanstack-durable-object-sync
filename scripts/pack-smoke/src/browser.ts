@@ -4,6 +4,7 @@ import {
   defaultReconnectDelay,
   doCollectionOptions,
   MutationRejectedError,
+  ReadRejectedError,
   SsrReadOnlyError,
   SsrSnapshotTransport,
   TransportClosedError,
@@ -12,5 +13,5 @@ import {
 } from "tanstack-durable-object-sync/client"
 
 const transport = new WebSocketTransport({ url: "wss://example.test/sync/1", reconnectDelay: defaultReconnectDelay(250) })
-export const errors = [MutationRejectedError, SsrReadOnlyError, TransportClosedError, WriteOutsideSubError]
+export const errors = [MutationRejectedError, ReadRejectedError, SsrReadOnlyError, TransportClosedError, WriteOutsideSubError]
 export { doCollectionOptions, SsrSnapshotTransport, transport }

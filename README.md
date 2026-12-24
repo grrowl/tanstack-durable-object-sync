@@ -274,50 +274,95 @@ resolve with the command's result on `committed`. A mutation is all-or-nothing; 
 command is not: the rows it wrote before it threw stay written, and every client
 receives them. Both run at most once per call, even when the socket drops and the
 client sends them again. If the Durable Object restarts while a command runs, the
-call rejects with code `OUTCOME_UNKNOWN`: the command may have run in part, so
+call rejects with `ConnectionLostError`: the command may have run in part, so
 look at the state before you call it again. Arguments and results may be
 null, booleans, numbers, strings, bigints of up to 64 bits, valid Dates,
 `Uint8Array`s, and arrays and plain objects of those; anything else is refused
 with an error. On the wire `undefined` arrives as `null` and `-0` as `0`.
 
-#### Transport lifecycle & reconnect
+#### Transport lifecycle and reconnect
 
-The transport auto-reconnects on an unexpected drop and resubscribes every
-collection from its single applied cursor (a windowed catch-up, not a
-re-snapshot). Tune the pacing with `reconnectDelay` (a base-delay `number` for
-the default jittered backoff, or a full `(attempt, closeCode?, closeReason?) =>
-number | null` policy — return `null` to stop). Application close codes
-(4000-4999) are terminal by default; wire `onClosed(code, reason)` to observe a
-deliberate server close (e.g. an auth rejection) — see
-[ADR-0016](./docs/adr/0016-reconnect-policy.md).
+Every read and write ends: with its answer, with an error, or because its owner
+released it. You never have to guess whether something is still waiting.
 
-`close()` disposes the transport, and `connect()` **revives** it: a later
-`connect()` clears the intentional-close latch, so a reused transport
-auto-reconnects and delivers `onClosed` again. A `connect()` (and any
-`subscribe`/`sendMut`/`fetch` awaiting it) never resolves disconnected — it
-rejects `TransportClosedError` if the transport was closed and stays closed
-([ADR-0020](./docs/adr/0020-connect-contract-abortable-open.md)).
+**Connecting.** The transport opens its socket with the first read or write. Both
+sides first say hello with their protocol version. If the versions differ, the
+transport ends with an error that says so. This happens when a browser still runs
+an old bundle after a deploy, and a page reload fixes it.
 
-The socket opener is injectable (`open`, for non-browser runtimes or tests). It
-receives an optional `AbortSignal` that `close()` aborts while the handshake is
-still in flight — honour it (close the socket, reject) so disposing a transport
-before its socket finishes connecting never leaks a CONNECTING socket:
+**A lost connection** is retried with jittered backoff for as long as a read or a
+write needs it. Your collections stay usable and catch up on what they missed. A
+write that was in flight is sent again and runs once. Set the pace with
+`reconnectDelay`: a base delay in ms, or a function
+`(attempt, closeCode?, closeReason?) => number | null`. To retry at once, for
+example on the browser's `online` event, call `transport.connect()`.
+
+**One time limit.** `timeoutMs` (default 10 000) is the longest a first read, a
+page of a live query, or a write waits, retries included. It does not restart when
+rows arrive. If an eager collection is so large that its first snapshot can take
+longer on a slow network, raise the limit or load it with
+`syncMode: "on-demand"`. Keep `timeoutMs` well below the time the server remembers
+a write (`dedupRetentionMs`, one hour by default), because a write that is sent
+again after that runs again.
+
+The same limit bounds the catch-up after a lost connection. It starts when the
+server can be reached again. While it cannot, your collections keep their rows and
+the transport keeps trying.
+
+**The end.** `close()`, a close code from 4000 to 4999 (whatever `reconnectDelay`
+says), or a `reconnectDelay` function that returns `null` ends the transport for
+good. Everything pending
+settles with an error, and so does every later read and write. `onClosed(code,
+reason)` tells you when it was not your own `close()`. Build a new transport, and
+new collections on it, to connect again. Do the same when the user changes: one
+transport belongs to one user and one Durable Object. Do not call `close()` from a
+React effect cleanup, because Strict Mode runs effects twice in development.
+
+What your code sees:
+
+| Error | Meaning |
+| --- | --- |
+| `MutationRejectedError` | The server said no. The write did not apply, or a command failed. `code` says why. |
+| `ConnectionLostError` | A write was sent and its outcome is unknown: no receipt came in time, the object restarted while a command ran, or its storage was replaced. The write may still land. An absent row does not prove that it failed, and trying again makes a new write. |
+| `ReadRejectedError` | The server could not serve a read. `code` is `UNKNOWN_COLLECTION`, `UNSUPPORTED_QUERY`, `LIMIT` or `INTERNAL`. The detail is in the Durable Object's log. |
+| `TransportClosedError` | The transport has ended. `cause` holds the reason. |
+
+A read error reaches you through the collection. If the first load of an eager
+collection fails, `preload()` rejects and its status is `error`. A failed
+on-demand query fails by itself, and the collection stays usable. If a collection
+was already showing rows and its live feed ends with an error, the rows stay and
+`collection.health.hasErrors` is true: show that they may be out of date. On a
+transport that still works, start again with `collection.reload()`, and mount a
+failed live query again.
+
+**Tokens.** `open` runs for every connection, so refresh the token there. A 4403
+close means the server has denied this user, and a retry cannot help:
 
 ```ts
-new WebSocketTransport<Api>({
-  url,
-  open: (signal) =>
-    new Promise((resolve, reject) => {
-      const ws = new WebSocket(url)
-      signal?.addEventListener("abort", () => { ws.close(); reject(new Error("aborted")) }, { once: true })
-      ws.addEventListener("open", () => resolve(ws))
-      ws.addEventListener("error", () => reject(new Error("ws error")))
-    }),
-})
+const openTransport = (onDenied: () => void) =>
+  new WebSocketTransport<Api>({
+    url,
+    open: async (signal) => {
+      const token = await getFreshToken() // from your auth library
+      return new Promise((resolve, reject) => {
+        const ws = new WebSocket(`${url}?token=${encodeURIComponent(token)}`)
+        // Close it if the dial is given up, or a connecting socket leaks.
+        const abort = () => { ws.close(); reject(signal?.reason) }
+        if (signal?.aborted) return abort()
+        signal?.addEventListener("abort", abort, { once: true })
+        ws.addEventListener("open", () => resolve(ws))
+        ws.addEventListener("error", () => reject(new Error("websocket error")))
+      })
+    },
+    // Sign in again, then build a new transport and new collections.
+    onClosed: (code) => { if (code === 4403) onDenied() },
+  })
 ```
 
-An opener that ignores the signal still works (the transport closes the socket
-once `open()` resolves), but a handshake that never resolves then leaks.
+A browser cannot see the HTTP status of a refused upgrade. A 401 or 403 answer
+looks like a server that is down, so it is retried until the reads and writes run
+out of time. To deny a user for good, accept the socket and close it with 4403
+([ADR-0016](./docs/adr/0016-reconnect-policy.md)).
 
 ### 4. SSR (experimental)
 
@@ -369,9 +414,8 @@ A render refuses writes and answers every read: mutations during SSR throw
 (`SsrReadOnlyError`), and every request an on-demand collection makes is read
 from the DO, as the browser's socket would answer it. That includes what
 `@tanstack/db` asks for on its own, so a render reads what the browser reads.
-One difference: a request the DO refuses (a predicate outside the floor, or a
-statement over a SQLite limit) fails the render, where the socket answers it
-with no rows and the browser's query does not fail (ADR-0011).
+A read the DO refuses fails the render with the `ReadRejectedError` the browser
+would get, and so does one with no answer within `timeoutMs` (default 10 000).
 
 > [!WARNING]
 > A limited on-demand query ordered by text with the default sort (this
@@ -545,18 +589,17 @@ show. The conventions, what's verified and how, and the full
   pattern of at most 50 bytes (`SQLITE_LIMIT_LIKE_PATTERN_LENGTH`, set by workerd;
   Cloudflare's Durable Objects limits page lists it). A longer pattern is refused,
   so a search box that builds `%term%` stops matching at 49 ASCII characters, or
-  about 17 CJK characters. Until refusals fail loud, a refused query reads as no
-  results.
+  about 17 CJK characters. The query then fails with `UNSUPPORTED_QUERY`.
 - **A column the table does not have:** a `where` or `orderBy` that names a
-  column the table does not have is refused, and the server logs one line. Until
-  refusals fail loud, the query reads as no results. Two names that used to
+  column the table does not have is refused with `UNSUPPORTED_QUERY`, and the server logs
+  the name. Two names that used to
   return rows are refused too: a name in another letter case than the declared
   one (`BODY` for `body`), and `rowid`.
 - **A nested field in a query** (`eq(m.title.length, 3)`, or an `orderBy` on one)
   loads every row the rest of the `where` matches, and the whole collection when
   nothing else is left (see the note on ordering above). This is for on-demand
   queries. An eager collection's own `where` on a nested field is still refused
-  and the collection stays empty. A frame built by hand that sends one to the
+  and its first load fails. A frame built by hand that sends one to the
   server is refused.
 
 ---

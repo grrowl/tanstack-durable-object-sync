@@ -4,6 +4,7 @@ import { type SubHandler, WebSocketTransport, type WebSocketLike } from "../src/
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
 import type { GatedApi, GatedTestDO } from "./test-worker.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY: a txId runs its handler at most once, even when a second frame for it
 // arrives while the first is still in flight (ADR-0025 amendment). `authorize`
@@ -29,7 +30,7 @@ async function openWs(room: string): Promise<WebSocket> {
   expect(res.status).toBe(101)
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket on 101 response")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -244,7 +245,7 @@ describe("a replayed committed flushes the socket's pending deltas first (ADR-00
     const open = async (): Promise<WebSocket> => {
       const res = await SELF.fetch(`https://example.com/slow/${room}`, { headers: { Upgrade: "websocket" } })
       const ws = res.webSocket!
-      ws.accept()
+      await sayHello(ws)
       return ws
     }
     const ws1 = await open()
@@ -272,7 +273,7 @@ describe("a replayed committed flushes the socket's pending deltas first (ADR-00
 // --- Full stack: the real transport's hold-and-replay (ADR-0021) -----------
 
 function noopHandler(): SubHandler {
-  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {} }
+  return { onSnap: () => {}, onSnapEnd: () => {}, onDelta: () => {}, onUptodate: () => {}, onReset: () => {}, onError: () => {} }
 }
 
 describe("hold-and-replay across a drop mid-authorize (ADR-0021 × ADR-0025 amendment)", () => {

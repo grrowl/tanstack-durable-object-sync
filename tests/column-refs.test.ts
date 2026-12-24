@@ -1,8 +1,8 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { UnsupportedPredicateError } from "../src/server/sql-compiler.ts"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY (ADR-0013 amendment 2026-11-17, column references): the SQL that builds a
 // snapshot and the evaluator that decides the deltas must read the same column.
@@ -38,7 +38,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -63,15 +63,20 @@ function exchange(ws: WebSocket, f: Sent, done: (x: Frame) => boolean): Promise<
 
 async function sub(ws: WebSocket, body: Sent): Promise<{ keys: Array<string>; end: string }> {
   const frames = await exchange(ws, { t: "sub", subId: "s1", collection: "messages", ...body }, (x) =>
-    x.sub === "s1" && (x.t === "snap-end" || x.t === "reset" || x.t === "uptodate"),
+    x.t === "error" || (x.sub === "s1" && (x.t === "snap-end" || x.t === "uptodate")),
   )
-  const mine = frames.filter((x) => x.sub === "s1")
-  return { keys: mine.filter((x) => x.t === "snap" || x.t === "d").map((x) => x.key!), end: mine.at(-1)!.t }
+  const last = frames.at(-1)!
+  if (last.t === "error") expect(last).toMatchObject({ request: "sub", id: "s1" })
+  const keys = frames.filter((x) => x.sub === "s1" && (x.t === "snap" || x.t === "d")).map((x) => x.key!)
+  return { keys, end: last.t === "error" ? last.code : last.t }
 }
 
-async function fetchPage(ws: WebSocket, body: Sent): Promise<Array<string>> {
-  const frames = await exchange(ws, { t: "fetch", fetchId: "f1", collection: "messages", ...body }, (x) => x.fetchId === "f1")
-  return frames.at(-1)!.rows!.map((r) => r.id)
+async function fetchPage(ws: WebSocket, body: Sent): Promise<Array<string> | string> {
+  const frames = await exchange(ws, { t: "fetch", fetchId: "f1", collection: "messages", ...body }, (x) => x.fetchId === "f1" || x.t === "error")
+  const last = frames.at(-1)!
+  if (last.t !== "error") return last.rows!.map((r) => r.id)
+  expect(last).toMatchObject({ request: "fetch", id: "f1" })
+  return last.code
 }
 
 type SnapshotReq = { collection: string; where?: unknown; orderBy?: unknown; limit?: number }
@@ -79,8 +84,7 @@ type Snapshot = { rows: Array<{ id: string }> }
 function readSyncSnapshot(room: string, req: SnapshotReq): Promise<Snapshot | { error: unknown }> {
   return runInDurableObject(stubFor(room), (inst) =>
     (inst as unknown as { readSyncSnapshot: (r: SnapshotReq, request: Request) => Promise<Snapshot> })
-      .readSyncSnapshot(req, new Request("https://example.com/ssr"))
-      .catch((error: unknown) => ({ error })),
+      .readSyncSnapshot(req, new Request("https://example.com/ssr")),
   )
 }
 
@@ -115,10 +119,10 @@ const MALFORMED: typeof SHAPES = [
   // 64 bit integer as one).
   { name: "an orderBy term holding a bigint and no column", cause: /orderBy clause/, orderBy: [{ x: 10n }], limit: 2 },
   // `name in COMPARATORS` followed the prototype chain and wrote broken SQL: a
-  // `fetch` got no reply (a `sub` got `reset` from the evaluator guard).
+  // `fetch` got no reply.
   { name: "a function named after an Object.prototype member", cause: /not supported/, where: fn("toString", ref("body"), val("b1")) },
   // The compiler read `args[0]` and `args[1]`, and the evaluator calls `args.map`
-  // and throws: a `fetch` returned rows (a `sub` got `reset` from the guard).
+  // and throws: a `fetch` returned rows.
   { name: "a function whose args is not an array", cause: /args/, where: { type: "func", name: "eq", args: { 0: ref("body"), 1: val("b1"), length: 2 } } },
   // Ignored without a word: with a limit, the first rows by rowid.
   { name: "an orderBy that is not an array", cause: /orderBy must be an array/, orderBy: { expression: ref("body") }, limit: 2 },
@@ -134,11 +138,11 @@ describe("a column reference the evaluator reads differently from SQL is refused
 
   for (const shape of [...SHAPES, ...MALFORMED]) {
     const { name: _n, cause, ...query } = shape
-    it(`sub, ${shape.name}: reset, nothing registered, logged`, async () => {
+    it(`sub, ${shape.name}: UNSUPPORTED_QUERY, nothing registered, logged`, async () => {
       const room = `ref-sub-${crypto.randomUUID()}`
       await seeded(room)
       const ws = await openWs(room)
-      expect(await sub(ws, query)).toEqual({ keys: [], end: "reset" })
+      expect(await sub(ws, query)).toEqual({ keys: [], end: "UNSUPPORTED_QUERY" })
       expect(lines.some((l) => cause.test(l))).toBe(true)
       const persisted = await runInDurableObject(stubFor(room), (_i, s) =>
         Array.from(s.storage.sql.exec("SELECT sub_id FROM _sync_subs")),
@@ -147,21 +151,20 @@ describe("a column reference the evaluator reads differently from SQL is refused
       ws.close()
     })
 
-    it(`fetch, ${shape.name}: an empty page, logged`, async () => {
+    it(`fetch, ${shape.name}: UNSUPPORTED_QUERY, logged`, async () => {
       const room = `ref-fetch-${crypto.randomUUID()}`
       await seeded(room)
       const ws = await openWs(room)
-      expect(await fetchPage(ws, query)).toEqual([])
+      expect(await fetchPage(ws, query)).toBe("UNSUPPORTED_QUERY")
       expect(lines.some((l) => cause.test(l))).toBe(true)
       ws.close()
     })
 
-    it(`readSyncSnapshot, ${shape.name}: throws`, async () => {
+    it(`readSyncSnapshot, ${shape.name}: UNSUPPORTED_QUERY, logged`, async () => {
       const room = `ref-snap-${crypto.randomUUID()}`
       await seeded(room)
-      const { error } = (await readSyncSnapshot(room, { collection: "messages", ...query })) as { error: Error }
-      expect(error).toBeInstanceOf(UnsupportedPredicateError)
-      expect(error.message).toMatch(cause)
+      expect(await readSyncSnapshot(room, { collection: "messages", ...query })).toEqual({ error: "UNSUPPORTED_QUERY" })
+      expect(lines.some((l) => cause.test(l))).toBe(true)
     })
   }
 
@@ -170,7 +173,7 @@ describe("a column reference the evaluator reads differently from SQL is refused
     await seeded(room)
     const ws = await openWs(room)
     const cursor = { whereCurrent: fn("eq", aliased, val("b1")), whereFrom: fn("gt", ref("body"), val("b1")) }
-    expect(await fetchPage(ws, { orderBy: by(ref("body")), limit: 2, cursor })).toEqual([])
+    expect(await fetchPage(ws, { orderBy: by(ref("body")), limit: 2, cursor })).toBe("UNSUPPORTED_QUERY")
     expect(lines.some((l) => /sourceAlias/.test(l))).toBe(true)
     ws.close()
   })

@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { expect, it, vi } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 const codec = createFrameCodec()
 
@@ -18,7 +19,7 @@ it.each(["close", "error"])("a socket %s cancels the only subscribed socket's bu
   const stub = env.SLOW_DO.get(env.SLOW_DO.idFromName(room))
   const response = await SELF.fetch(`https://example.com/slow/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = response.webSocket!
-  ws.accept()
+  await sayHello(ws)
   const frames: Array<ServerFrame> = []
   ws.addEventListener("message", (event) => {
     frames.push(codec.decode((event as MessageEvent).data as ArrayBuffer) as ServerFrame)

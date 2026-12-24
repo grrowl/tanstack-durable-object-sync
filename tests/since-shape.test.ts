@@ -2,13 +2,14 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import type { ClientFrame, ServerFrame } from "../src/wire/frames.ts"
+import { sayHello } from "./hello.ts"
 
 // WHY (ADR-0012 amendment 2026-11-17, `since`): the server read `since` with
 // `Number()`, so `"1e400"` became Infinity and was answered `uptodate` at the
 // current position: the client was told it was up to date without being sent
 // anything. `"abc"` became NaN and got a snapshot. A position is a SQLite
 // INTEGER, so `since` must be its plain decimal form; any other `since` is a
-// malformed frame (D1: dropped, logged, no reply). A well formed `since` past
+// malformed frame, refused with an error. A well formed `since` past
 // the current position cannot be a position this object gave out, so it gets
 // `reset` and a snapshot, never `uptodate`.
 
@@ -19,7 +20,7 @@ async function openWs(room: string): Promise<WebSocket> {
   const res = await SELF.fetch(`https://example.com/sync/${room}`, { headers: { Upgrade: "websocket" } })
   const ws = res.webSocket
   if (!ws) throw new Error("no webSocket")
-  ws.accept()
+  await sayHello(ws)
   return ws
 }
 
@@ -72,7 +73,7 @@ describe("`since` must be a plain decimal position (ADR-0012 amendment 2026-11-1
   ]
 
   for (const [name, since] of malformed) {
-    it(`a sub whose since is ${name} is dropped: no reply, nothing stored`, async () => {
+    it(`a sub whose since is ${name} is refused, and nothing is stored`, async () => {
       const room = `since-bad-${name.replace(/\W+/g, "-")}`
       const { ws } = await seeded(room)
       send(ws, { t: "sub", subId: "bad", collection: "messages", since })
@@ -80,8 +81,8 @@ describe("`since` must be a plain decimal position (ADR-0012 amendment 2026-11-1
       // arrives before `ok`'s snapshot ends.
       send(ws, { t: "sub", subId: "ok", collection: "messages" })
       const frames = await collectUntil(ws, (f) => f.t === "snap-end" && f.sub === "ok")
-      expect(frames.filter((f) => f.sub === "bad")).toEqual([])
-      expect(frames.some((f) => f.t === "uptodate")).toBe(false)
+      expect(frames.map((f) => f.t).filter((t) => t !== "snap")).toEqual(["error", "snap-end"])
+      expect(frames.find((f) => f.t === "error")).toEqual({ t: "error", request: "sub", id: "bad", code: "UNSUPPORTED_QUERY" })
       expect(await storedSubIds(room)).toEqual(["ok"])
       ws.close()
     })

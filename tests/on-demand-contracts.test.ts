@@ -302,8 +302,7 @@ describe("release and reload (upstream: 'support a release/load gap')", () => {
 
 describe("a refused subscription stays contained", () => {
   it("an unsupported predicate beside a valid subset: the valid rows stay, no resubscribe storm", async () => {
-    // Pre-fix the refusal (`reset`, no snapshot) truncated the WHOLE collection,
-    // and the truncate replay re-subscribed the refused predicate, forever.
+    // A refusal is the error of its own query. It must not touch the collection.
     const r = room("refused")
     const frames: Array<string> = []
     const t = transportFor(r, { frames })
@@ -313,7 +312,7 @@ describe("a refused subscription stays contained", () => {
     await ok.preload()
     await waitFor(() => ok.size === 3)
     const bad = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => ilike(m.body, "%0%")))
-    await Promise.race([bad.preload().catch(() => {}), sleep(300)])
+    await expect(bad.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
     await sleep(300)
     expect(frames.length).toBeLessThanOrEqual(3)
     expect(ok.size).toBe(3)
@@ -471,7 +470,6 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     let releaseFetch: (() => void) | null = null
     let released = false
     const transport = {
-      connect: async () => {},
       subscribe: async (subId: string, _c: string, h: SubHandler) => {
         subs.push(subId)
         handlers.set(subId, h)
@@ -561,6 +559,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
     const ac = new AbortController()
     const covered = { where: eqBody("x"), limit: 10, signal: ac.signal }
     const p = h.res.loadSubset(covered)
+    await sleep(0) // the page is asked for
     ac.abort()
     h.res.unloadSubset(covered)
     h.releaseFetch()
@@ -585,7 +584,7 @@ describe("loadSubset / unloadSubset contract pins (fake transport)", () => {
 })
 
 describe("codex diff review: pinned fixes", () => {
-  type Opts = { where?: unknown; orderBy?: unknown; limit?: number; signal?: AbortSignal }
+  type Opts = { where?: unknown; orderBy?: unknown; limit?: number; signal?: AbortSignal; cursor?: unknown }
   type OnDemand = { loadSubset: (o: Opts) => true | Promise<void>; unloadSubset: (o: Opts) => void }
   const eqBody = (v: string): unknown => ({ type: "func", name: "eq", args: [{ type: "ref", path: ["body"] }, { type: "val", value: v }] })
 
@@ -658,7 +657,6 @@ describe("codex diff review: pinned fixes", () => {
     let releaseFetch: (() => void) | null = null
     let released = false
     const transport = {
-      connect: async () => {},
       subscribe: async (subId: string, _c: string, h: SubHandler) => {
         subs.push(subId)
         handlers.set(subId, h)
@@ -717,6 +715,18 @@ describe("codex diff review: pinned fixes", () => {
     expect(h.subs.length).toBe(3)
   })
 
+  it("a cursor page cannot reinstall rows after its covering watch was released", async () => {
+    const h = harness([{ id: "late", body: "x" }])
+    const watch = { where: eqBody("x"), limit: 1 }
+    await h.res.loadSubset(watch)
+    const page = h.res.loadSubset({ ...watch, cursor: { whereFrom: eqBody("x") } })
+    h.res.unloadSubset(watch)
+    h.releaseFetch()
+    await page
+    expect(h.unsubs).toEqual(h.subs)
+    expect(h.rows.has("late")).toBe(false)
+  })
+
   it("one owner's abort does not cancel a covered fetch another owner shares", async () => {
     const h = harness([{ id: "cold", body: "x" }])
     await h.res.loadSubset({ where: eqBody("x"), limit: 1 }) // the watch
@@ -746,7 +756,6 @@ describe("codex second review: pinned fixes", () => {
     const unsubs: Array<string> = []
     const handlers = new Map<string, SubHandler>()
     const transport = {
-      connect: async () => {},
       subscribe: async (subId: string, _c: string, h: SubHandler, where?: unknown, _o?: unknown, limit?: number) => {
         subs.push(subId)
         handlers.set(subId, h)
@@ -787,15 +796,16 @@ describe("codex second review: pinned fixes", () => {
     expect(await settledWithin(pending)).toBe(true)
   })
 
-  it("a request covered by a pending watch that is then refused opens its own", async () => {
+  it("a request covered by a pending watch that is then refused fails with it, and can ask again", async () => {
     const h = harness((_where, limit) => limit === 5) // the first (unlimited) watch never completes
     const first = h.res.loadSubset({ where: eqBody("x") })
     const second = h.res.loadSubset({ where: eqBody("x"), limit: 5 }) // waits on the pending watch
     expect(h.subs.length).toBe(1)
-    h.handlers.get(h.subs[0]!)!.onReset() // refused before its first snapshot
-    expect(await settledWithin(first)).toBe(true)
-    expect(await settledWithin(second)).toBe(true)
-    expect(h.subs.length).toBe(2) // the covered request fell back to its own watch
+    h.handlers.get(h.subs[0]!)!.onError(new Error("refused"))
+    await expect(first).rejects.toThrow("refused")
+    await expect(second).rejects.toThrow("refused")
+    expect(await settledWithin(h.res.loadSubset({ where: eqBody("x"), limit: 5 }))).toBe(true)
+    expect(h.subs.length).toBe(2)
   })
 
   it("two compatible queries mounted together share one server sub", async () => {
@@ -825,24 +835,26 @@ describe("codex third review: pinned fixes", () => {
       sleep(ms).then(() => "pending"),
     ])
 
-  function harness(opts: { snaps: (where: unknown, limit?: number) => boolean; failSub?: (where: unknown, limit?: number) => Error | null }) {
+  function harness(opts: { snaps: (where: unknown, limit?: number) => boolean; failSub?: (where: unknown, limit?: number) => Error | null; fetch?: () => Promise<Array<unknown>> }) {
     const subs: Array<string> = []
+    const unsubs: Array<string> = []
+    const rows = new Set<string>()
+    const failed: Array<unknown> = []
     const handlers = new Map<string, SubHandler>()
     let receipt: true | Promise<void> = true
     const transport = {
-      connect: async () => {},
       subscribe: async (subId: string, _c: string, h: SubHandler, where?: unknown, _o?: unknown, limit?: number) => {
         subs.push(subId)
         handlers.set(subId, h)
         const fail = opts.failSub?.(where, limit)
         if (fail) {
-          await sleep(10) // e.g. the connect under it fails
-          throw fail
+          await sleep(10)
+          return h.onError(fail)
         }
         if (opts.snaps(where, limit)) h.onSnapEnd()
       },
-      unsubscribe: () => {},
-      fetch: async () => [],
+      unsubscribe: (id: string) => unsubs.push(id),
+      fetch: opts.fetch ?? (async () => []),
       sendMut: async () => ({}),
       close: () => {},
     } as unknown as WebSocketTransport<TestApi>
@@ -850,12 +862,14 @@ describe("codex third review: pinned fixes", () => {
     const res = (adapter as unknown as { sync: { sync: (p: unknown) => OnDemand } }).sync.sync({
       collection: { get: () => undefined },
       begin: () => {},
-      write: () => {},
+      write: (m: { type: string; value?: { id: string }; key?: string }) =>
+        m.type === "delete" ? rows.delete(m.key!) : rows.add(m.value!.id),
       commit: () => receipt,
       markReady: () => {},
+      fail: (e: unknown) => failed.push(e),
       truncate: () => {},
     })
-    return { subs, handlers, res, setReceipt: (r: true | Promise<void>) => (receipt = r) }
+    return { subs, unsubs, rows, failed, handlers, res, setReceipt: (r: true | Promise<void>) => (receipt = r) }
   }
 
   it("a truncate settles orphaned loads only once the truncate itself is applied", async () => {
@@ -887,7 +901,7 @@ describe("codex third review: pinned fixes", () => {
     }
   })
 
-  it("a request waiting on a pending watch fails with it when that watch's subscribe fails", async () => {
+  it("a request waiting on a pending watch fails with it when that watch fails", async () => {
     const h = harness({
       snaps: () => true,
       failSub: (_where, limit) => (limit === undefined ? new Error("connect failed") : null),
@@ -896,5 +910,73 @@ describe("codex third review: pinned fixes", () => {
     const waiter = h.res.loadSubset({ where: eqBody("x"), limit: 5 }) // covered by the pending watch
     expect(await outcome(opener)).toBe("rejected: connect failed")
     expect(await outcome(waiter)).toBe("rejected: connect failed") // not left loading forever
+  })
+
+  it("a watch that ends before its snapshot rejects its load, and takes only its own rows", async () => {
+    const h = harness({ snaps: (where) => where === x })
+    const x = eqBody("x")
+    await h.res.loadSubset({ where: x })
+    h.handlers.get(h.subs[0]!)!.onDelta("insert", "shared", { id: "shared" })
+    const y = h.res.loadSubset({ where: eqBody("y") })
+    const second = h.handlers.get(h.subs[1]!)!
+    second.onSnap("shared", { id: "shared" })
+    second.onSnap("partial", { id: "partial" })
+    second.onError(new Error("timed out"))
+    expect(await outcome(y)).toBe("rejected: timed out")
+    expect([...h.rows]).toEqual(["shared"])
+    expect(h.failed).toEqual([]) // the collection is fine, one request was not
+
+    const again = h.res.loadSubset({ where: eqBody("y") })
+    expect(h.subs.length).toBe(3) // the failed load is not shared with fresh demand
+    h.handlers.get(h.subs[2]!)!.onSnapEnd()
+    expect(await outcome(again)).toBe("resolved")
+  })
+
+  it("a live watch that ends fails the run once: every load settles, every watch goes, no load starts", async () => {
+    const x = eqBody("x")
+    const h = harness({ snaps: (where) => where === x })
+    await h.res.loadSubset({ where: x })
+    const pending = h.res.loadSubset({ where: eqBody("y") })
+    const error = new Error("access revoked")
+    h.handlers.get(h.subs[0]!)!.onError(error)
+    expect(await outcome(pending)).toBe("rejected: access revoked")
+    expect(h.failed).toEqual([error])
+    expect(h.unsubs.sort()).toEqual([...h.subs].sort())
+    expect(await outcome(h.res.loadSubset({ where: x }))).toMatch(/rejected: .*run has ended/)
+    expect(h.subs.length).toBe(2)
+  })
+
+  it("a failed covered request gives up its watch at once", async () => {
+    const h = harness({ snaps: () => true, fetch: () => Promise.reject(new Error("page lost")) })
+    const watch = { where: eqBody("x"), limit: 2 }
+    await h.res.loadSubset(watch)
+    expect(await outcome(h.res.loadSubset({ where: eqBody("x"), limit: 5 }))).toBe("rejected: page lost")
+    h.res.unloadSubset(watch)
+    expect(h.unsubs).toEqual(h.subs)
+  })
+
+  it("a late release of a failed covered request leaves the retried request and its watch live", async () => {
+    // One options object can own two loads at once: the failed one, which core has
+    // not released yet, and its retry. A release must give up the older one.
+    let reads = 0
+    const h = harness({
+      snaps: () => true,
+      fetch: async () => {
+        if (++reads === 1) throw new Error("page timeout")
+        return []
+      },
+    })
+    const watch = { where: eqBody("x"), limit: 2 }
+    const covered = { where: eqBody("x"), limit: 5 }
+    await h.res.loadSubset(watch)
+    expect(await outcome(h.res.loadSubset(covered))).toBe("rejected: page timeout")
+    await h.res.loadSubset(covered)
+    expect(reads).toBe(2)
+    h.res.unloadSubset(watch)
+    h.res.unloadSubset(covered) // the first load's release arrives after the retry
+    expect(h.unsubs).toEqual([])
+    h.res.unloadSubset(covered)
+    expect(h.unsubs).toEqual(h.subs)
+    expect(h.subs).toHaveLength(1)
   })
 })
