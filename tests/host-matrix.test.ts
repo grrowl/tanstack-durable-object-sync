@@ -209,32 +209,21 @@ describe("Syncable over a partyserver-like host (ADR-0015)", () => {
     })
   })
 
-  it("bare DO treats a legacy untagged socket as sync (0.4.0 → mixin migration)", async () => {
-    // A socket accepted by 0.4.0 carried NO tag. After the mixin upgrade, such a
-    // socket can wake out of hibernation; the bare DO must still treat it as sync
-    // (it owns every socket), or a pre-existing client's frames are silently
-    // ignored. Simulate it by accepting an untagged socket directly.
-    const room = "legacy-untagged"
+  it("a bare DO does not claim an untagged socket: it is the author's own", async () => {
+    const room = "untagged-bare"
     await openWs(`/sync/${room}`) // construct the DO + its schema
-    const stub = env.SYNC_DO.get(env.SYNC_DO.idFromName(room))
-    await runInDurableObject(stub, async (instance, state) => {
+    await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), async (instance, state) => {
       const pair = new WebSocketPair()
       const server = pair[1]
-      state.acceptWebSocket(server) // NO tag — exactly what 0.4.0 did
-      const client = pair[0]
-      client.accept()
-      const got = new Promise<ServerFrame>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("untagged socket frame ignored")), 2000)
-        client.addEventListener(
-          "message",
-          (e) => { clearTimeout(t); resolve(codec.decode(e.data as ArrayBuffer) as ServerFrame) },
-          { once: true },
-        )
-      })
-      // The mixin must PROCESS the frame (a snap-end back), not delegate/ignore it.
-      const handler = instance as unknown as { webSocketMessage(ws: WebSocket, m: ArrayBuffer): Promise<void> }
-      await handler.webSocketMessage(server, codec.encode(sub("s1", "messages")) as unknown as ArrayBuffer)
-      expect((await got).t).toBe("snap-end")
+      state.acceptWebSocket(server)
+      pair[0].accept()
+      const first = new Promise<unknown>((resolve) =>
+        pair[0].addEventListener("message", (e) => resolve(e.data), { once: true }),
+      )
+      const handler = instance as unknown as { webSocketMessage(ws: WebSocket, m: Uint8Array): Promise<void> }
+      await handler.webSocketMessage(server, codec.encode(sub("s1", "messages")))
+      server.send("marker") // an answer to the `sub` would arrive before this
+      expect(await first).toBe("marker")
     })
   })
 

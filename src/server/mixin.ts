@@ -175,8 +175,7 @@ export function Syncable<Env = unknown, TUser = unknown>() {
       /** True when `Base` defines a `fetch` we can delegate non-sync traffic to.
        *  On a bare `DurableObject` this is false and the mixin owns all upgrades. */
       readonly #hasSuperFetch: boolean
-      /** True when `Base === DurableObject`. A bare DO shares its sockets with no
-       *  host, so tddc owns every socket (incl. legacy untagged 0.4.0 sockets). */
+      /** True when `Base === DurableObject`, so there is no host to share with. */
       readonly #isBareDO: boolean
 
       // ---- tuning knobs (protected, overridable — ADR-0015) ------------------
@@ -224,13 +223,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         this.#caseSensitiveLike = this.#isBareDO
         if (this.#autoResponse) this.#applyAutoResponse(true)
         if (this.#caseSensitiveLike) this.#applyCaseSensitiveLike(true)
-        // Restore live sockets after a hibernation wake. On a bare DO tddc owns
-        // EVERY socket (there is no host to share with), so restore all of them —
-        // including legacy untagged sockets accepted by a pre-mixin 0.4.0 build
-        // that survive the wake across an upgrade. Over any other base, restore
-        // ONLY our tagged sockets so the broadcaster never touches a host socket.
-        const restore = this.#isBareDO ? this.ctx.getWebSockets() : this.ctx.getWebSockets(SYNC_TAG)
-        for (const ws of restore) this.#liveWs.add(ws)
+        // Restore live sockets after a hibernation wake: ONLY our tagged ones, so
+        // the broadcaster never touches a socket of the host or the author.
+        for (const ws of this.ctx.getWebSockets(SYNC_TAG)) this.#liveWs.add(ws)
         this.#broadcaster = new Broadcaster((ws, frame) => this.#send(ws, frame), () => this.tickMs)
         this.#broadcaster.start(() => this.#liveWs)
         const self = this
@@ -494,12 +489,9 @@ export function Syncable<Env = unknown, TUser = unknown>() {
         return new Response(null, { status: 101, webSocket: client })
       }
 
-      /** True iff `ws` is a tddc sync socket. On a bare DO tddc owns every socket
-       *  (no host to share with), so all sockets are sync — which also keeps a
-       *  legacy untagged 0.4.0 socket working after the mixin upgrade. Over any
-       *  other base, only SYNC_TAG sockets are ours; the rest delegate to `super`. */
+      /** True iff `ws` is a tddc sync socket; the rest delegate to `super`. */
       #isSyncSocket(ws: WebSocket): boolean {
-        return this.#isBareDO || this.ctx.getTags(ws).includes(SYNC_TAG)
+        return this.ctx.getTags(ws).includes(SYNC_TAG)
       }
 
       /** The socket's durable id (ADR-0019), read back from its accept-time
