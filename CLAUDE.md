@@ -49,7 +49,7 @@ load-bearing; judgment on the trivial.
   when idle).
 - `server/{dedup,subscriptions,sql-compiler}.ts` — txId dedup; sub registry;
   IR→SQLite.
-- `client/transport.ts` — `WebSocketTransport`; the single `appliedSeq` cursor.
+- `client/transport.ts` — `WebSocketTransport`; one token per subscription.
 - `client/do-collection.ts` — the TanStack collection-options creator; eager +
   on-demand.
 - `wire/` — frames + MessagePack / tagged-value codecs.
@@ -58,8 +58,9 @@ load-bearing; judgment on the trivial.
 
 Each is load-bearing and guarded by an ADR — read it before you touch the area.
 
-- **One client cursor**, advanced only at commit boundaries. No second ack
-  channel. (0002)
+- **A subscription's token moves only with its own applied answer**, or with a
+  broadcast while it is live on that socket. A receipt, a page or another
+  subscription never moves it. (`docs/contract.md` lines 2 to 5)
 - **Deltas flush before `committed`** on the originating socket. (0002 C1)
 - **The DO never joins/aggregates/runs IVM** — reads are client-side. (0001)
 - **Sole TEXT-affinity, client-supplied pk** — optimistic id == confirmed id.

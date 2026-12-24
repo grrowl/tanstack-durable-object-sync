@@ -20,8 +20,8 @@ the sync to your DO. It's as at home streaming an LLM's output token-by-token as
 it is doing ordinary CRUD.
 
 It's a deliberately plain topology, each part doing what it does best. One
-authoritative writer keeps the change log totally ordered and contiguous, so a
-single cursor drives live deltas, reconnect catch-up, and write confirmation
+authoritative writer keeps one ordered change log, and one stream carries live
+changes, reconnect catch-up, and write confirmation
 alike — no second ack channel, no CRDT to merge, no Postgres to mirror. The
 Durable Object holds authoritative state and assigns order; TanStack DB gives
 the client its reactive layer (live queries, IVM, optimistic rollback); this
@@ -53,7 +53,7 @@ optimistic rollback) comes from TanStack DB for free.
 | **Source of truth** | The Durable Object's own SQLite. No Postgres, no external sync service. |
 | **Transport** | One WebSocket per DO. Hibernation-native. |
 | **Writes** | Bidirectional. Optimistic on the client; authoritative in the DO. |
-| **Confirmation** | A position in the one stream the client already tails — no second ack channel. |
+| **Confirmation** | A receipt in the one stream the client already reads, after the changes the write made. |
 | **Reads** | Live queries via TanStack DB's client-side IVM. The DO never joins or aggregates. |
 | **Consistency** | Server-authoritative. Single writer per DO. No CRDTs, no multi-DO transactions. |
 
@@ -68,10 +68,15 @@ optimistic rollback) comes from TanStack DB for free.
   fires a trigger appending to a single per-DO change log. That log is the
   one ordered stream — the source of truth for live deltas, reconnect
   catch-up, *and* write confirmation.
-- **One cursor.** The client tracks a single position (`appliedSeq`). A
-  write is confirmed when that position passes the sequence the DO assigned
-  the write — exactly Electric's `awaitTxId`, reduced to a `>=` comparison
-  because a single writer produces a contiguous log.
+- **Each subscription resumes from its own place.** A subscription is one live
+  read of a collection. It remembers how far into the log its rows are complete.
+  Only its own answers move that place, and only after its rows are applied.
+  After a lost connection it asks for the changes since then. If the log no longer
+  reaches back that far, or the object's storage was replaced, it gets a fresh
+  snapshot that replaces its rows.
+- **A write is confirmed by its receipt.** The Durable Object sends the changes a
+  write made to your own subscriptions first, and then the receipt. So when
+  `insert()` settles, your collection already has the confirmed row.
 - **Client-supplied keys.** The client mints the primary key (ULID / UUIDv7),
   so the optimistic row and the confirmed row are *the same row* — the write
   applies locally under the chosen id and the server confirms that same id, with
@@ -340,7 +345,10 @@ on-demand query fails by itself, and the collection stays usable. If a collectio
 was already showing rows and its live feed ends with an error, the rows stay and
 `collection.health.hasErrors` is true: show that they may be out of date. On a
 transport that still works, start again with `collection.reload()`, and mount a
-failed live query again.
+failed live query again. A row the collection cannot accept ends its live feed in
+the same way, e.g. when your `getKey` throws for it. Nothing that arrived together
+with that row is applied. An error thrown by your own `subscribeChanges` callback
+ends the live feed too, because `@tanstack/db` passes it on, so catch errors there.
 
 **Tokens.** `open` runs for every connection, so refresh the token there. A 4403
 close means the server has denied this user, and a retry cannot help:
@@ -371,58 +379,84 @@ looks like a server that is down, so it is retried until the reads and writes ru
 out of time. To deny a user for good, accept the socket and close it with 4403
 ([ADR-0016](./docs/adr/0016-reconnect-policy.md)).
 
-### 4. SSR (experimental)
+### 4. Server rendering
 
-Built on TanStack DB's SSR support (`DbClient` `dehydrate()`/`hydrate()` and
-the `exportSyncMeta`/`importSyncMeta`/`mergeSyncMeta` sync hooks). Why/how
-trade-offs live in [ADR-0011](./docs/adr/0011-ssr-dehydrate-hydrate.md).
+A server render reads rows from the Durable Object and puts them in the page. The
+browser shows those rows at once, and then loads its own. The page carries rows
+and nothing else, so nothing the render read can make the browser miss a change.
 
-On the worker, render through a **per-request** `DbClient` backed by snapshot
-reads (one per subscription, one or two per fetch) — no WebSocket from the
-render path:
-
-```ts
-// Route loader / server handler (per request!)
-import { DbClient, collectionOptions } from "@tanstack/db"
-import { doCollectionOptions, SsrSnapshotTransport } from "tanstack-durable-object-sync/client"
-
-const stub = env.CHAT_DO.get(env.CHAT_DO.idFromName(sessionId))
-// `request` is the incoming (claims-bearing) Request — the DO runs it through
-// parseAttachment, the SAME auth gate as the WebSocket upgrade.
-const transport = new SsrSnapshotTransport<Api>({
-  read: (req) => stub.readSyncSnapshot(req, request),
-})
-const db = new DbClient()
-const messages = db.collection(
-  collectionOptions("messages", () =>
-    doCollectionOptions<Api, "messages">({ transport, table: "messages", getKey: (m) => m.id }),
-  ),
-)
-await messages.preload()
-return { dbState: db.dehydrate() } // rows + our resume cursor (opaque syncMeta)
-```
-
-In the browser, hydrate before going live. The collection is ready
-immediately with the dehydrated rows (stale-while-revalidate); the first sub
-resumes from the dehydrated cursor, so the catch-up applies exactly what
-changed while the HTML was in flight — updates *and* deletes:
+On the server, make a new `DbClient` and a new `SsrSnapshotTransport` for each
+request. Preload each query the page shows, and put the dehydrated state in the
+page:
 
 ```ts
-const db = new DbClient()
-db.hydrate(dbState) // or, in React: <DbProvider client={db}><HydrationBoundary state={dbState}>…</HydrationBoundary></DbProvider>
-const messages = db.collection(
-  collectionOptions("messages", () =>
-    doCollectionOptions<Api, "messages">({ transport: wsTransport, table: "messages", getKey: (m) => m.id }),
-  ),
+// messages.ts: shared by the server and the browser
+import { collectionOptions, type InitialQueryBuilder } from "@tanstack/db"
+import { doCollectionOptions, type Transport } from "tanstack-durable-object-sync/client"
+
+export const messages = collectionOptions("messages", (client) =>
+  doCollectionOptions<Api, "messages">({
+    transport: client.requireDependency<Transport<Api>>("transport"),
+    table: "messages",
+    getKey: (m) => m.id,
+  }),
 )
+export const latest = (q: InitialQueryBuilder) =>
+  q.from({ m: messages }).orderBy(({ m }) => m.created_at, "asc")
 ```
 
-A render refuses writes and answers every read: mutations during SSR throw
-(`SsrReadOnlyError`), and every request an on-demand collection makes is read
-from the DO, as the browser's socket would answer it. That includes what
-`@tanstack/db` asks for on its own, so a render reads what the browser reads.
-A read the DO refuses fails the render with the `ReadRejectedError` the browser
-would get, and so does one with no answer within `timeoutMs` (default 10 000).
+```ts
+// Route loader or server handler
+import { DbClient } from "@tanstack/react-db"
+import { SsrSnapshotTransport } from "tanstack-durable-object-sync/client"
+
+const stub = env.SESSION_DO.get(env.SESSION_DO.idFromName(sessionId))
+// `request` holds the claims your Worker stamped, as for the WebSocket upgrade.
+const transport = new SsrSnapshotTransport<Api>({ read: (req) => stub.readSyncSnapshot(req, request) })
+const db = new DbClient({ transport })
+await db.preloadLiveQuery({ query: latest })
+return { dbState: db.dehydrate() }
+```
+
+In the page, hydrate that state and use the same query. In the browser the client
+holds the `WebSocketTransport`:
+
+```tsx
+<DbProvider client={db}>
+  <HydrationBoundary state={dbState}>
+    <ChatRoom /> {/* useLiveQuery({ query: latest }) */}
+  </HydrationBoundary>
+</DbProvider>
+```
+
+With TanStack Start, `routerWithDbClient` does the dehydrate and hydrate steps for
+you. See [`examples/ssr`](./examples/ssr).
+
+What happens in the browser:
+
+- `useLiveQuery` shows the rendered rows from the first paint and does not report
+  `isLoading`. It keeps them until the browser's own rows have arrived.
+- An eager collection takes a fresh snapshot. It replaces the rendered rows in one
+  step, so a row that was deleted in the meantime goes and the list is never empty
+  in between.
+- An on-demand collection drops the rendered rows when it starts, and each mounted
+  query loads its own. Preload the query with `preloadLiveQuery`, as above. With
+  only the collection's rows in the page, the query can show a loading state after
+  the first paint.
+- If the browser's own load fails, `useLiveQuery` reports the error. To keep the
+  rendered rows of an eager collection on the page in that case, also call
+  `await db.collection(messages).preload()` on the server. The collection then
+  starts `ready` with its rendered rows, and a failed load shows in
+  `collection.health.hasErrors`.
+- The eager rows travel twice, once in the page and once over the socket. For a
+  large collection, use `syncMode: "on-demand"`.
+
+A render refuses writes and answers every read. A mutation during a render throws
+`SsrReadOnlyError`. Every request an on-demand collection makes is read from the
+Durable Object, including the ones `@tanstack/db` makes on its own, and each is
+answered as of one moment. A read the Durable Object refuses fails the render with
+the `ReadRejectedError` the browser would get, and so does one with no answer
+within `timeoutMs` (default 10 000).
 
 > [!WARNING]
 > A limited on-demand query ordered by text with the default sort (this
@@ -464,9 +498,9 @@ browser-verified.
   so `transport.call.*` is scoped to that DO's commands, and a cross-DO feed
   merged client-side (the DO never joins — ADR-0001).
 - **[`examples/ssr`](./examples/ssr)** — TanStack Start on Cloudflare with
-  `routerWithDbClient`: a loader-preloaded page (rows in the server HTML,
-  WebSocket resumes from the dehydrated cursor) and a Suspense-streaming page
-  (`useLiveSuspenseQuery`, result streamed into the document). ADR-0011.
+  `routerWithDbClient`: a loader-preloaded page (rows in the server HTML, then
+  the browser's own over the WebSocket) and a Suspense-streaming page
+  (`useLiveSuspenseQuery`, result streamed into the document).
 
 > [!TIP]
 > Using on-demand with `orderBy` + `limit`? Add a **range index** on the order

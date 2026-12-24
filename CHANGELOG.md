@@ -22,6 +22,34 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Changed
 
+- **BREAKING: each subscription resumes from its own place, and the shared cursor
+  is gone.** After a lost connection every subscription used to resume from one
+  position. If the connection dropped again before all of them had caught up, the
+  others skipped the changes they had missed, for good and with no error. Now only
+  a subscription's own answers move its place, and a write receipt, a page or
+  another subscription never does. Removed from `WebSocketTransport` and
+  `Transport`: `appliedCursor`, `hasPosition`, `seedCursor()`, `awaitSeq()` and
+  the `since` argument of `subscribe()`. To wait for a write, await the write.
+- **BREAKING for a custom `SubHandler`:** it gets whole answers. `onSnapshot(rows)`
+  replaces `onSnap` and `onSnapEnd`, and `onChanges(changes)` replaces `onDelta`
+  and `onUptodate`. `onRestart` is gone, because an answer that a drop cut short is
+  never delivered. `onReset` is optional. A handler that throws ends its
+  subscription with that error.
+- **BREAKING (raw clients only):** a `sub` frame carries `token: { logId, seq }`
+  in place of `since`. The server resumes from it when it can prove the rows.
+  Otherwise it sends `reset` and a snapshot. `reset` always names its subscription.
+- **BREAKING: a server render hands over rows and no position.** The browser's
+  first subscription takes a fresh snapshot that replaces the rendered rows. An
+  on-demand collection drops them when it starts, and each mounted query loads its
+  own. To show rendered rows from the first
+  paint with no loading state, preload the query with `db.preloadLiveQuery()`, or
+  use `routerWithDbClient`. This costs one more transfer of an eager collection.
+  `DoSyncMeta` is gone, and so is
+  the `cursor` in the answer of `readSyncSnapshot`. Server rendering is no longer
+  experimental.
+- `readSyncSnapshot` takes a `cursor` and answers the whole page as of one moment.
+  A render used to read such a page in two parts, and a row could move between them.
+
 - **BREAKING: every socket begins with a hello, and both ends must be upgraded
   together.** The client and the server exchange their protocol version before
   any read or write. A server closes a socket whose first frame is not a hello of
@@ -165,6 +193,23 @@ While pre-1.0, the public API may change between 0.x releases.
 
 ### Fixed
 
+- **A server-rendered page can no longer leave out or keep rows for good.** A
+  collection that the render created but did not load could stay without its older
+  rows. An on-demand query mounted later could show a row that was deleted after
+  the render. A page that arrived late could bring back deleted rows. A column added
+  after the render never reached the browser.
+- **`reload()` no longer brings back a deleted row.** This happened when the row
+  arrived while a local write was in flight and was deleted before the reload. A
+  snapshot now replaces all rows of an eager collection in one commit.
+- **A row replaced while a local write is in flight shows its last value.** A
+  second `INSERT OR REPLACE` of the row left the collection with the first value and
+  with no error. A change that cannot be applied now ends the collection's live
+  feed with an error, and nothing that arrived with it is applied.
+- **A client keeps up with an object whose storage was recreated.** The place of a
+  subscription names its log, so a place in the old log is never taken for one in
+  the new log, whatever their numbers are.
+- **A reconnect after the change log was emptied by its age limit** no longer loads
+  everything again when nothing was missed.
 - **Deleting an object's storage reconnects its clients.** After
   `storage.deleteAll()` a connected client kept the rows of the old storage and
   got no changes. The object now closes such sockets when it wakes.

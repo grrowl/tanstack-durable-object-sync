@@ -2,10 +2,9 @@
 
 Server-side rendering end to end (ADR-0011): a TanStack Start app on Cloudflare
 Workers reads a `todos` collection from the sync DO **without a WebSocket**,
-dehydrates it into the router payload, hydrates in the browser for an instant
-first paint, then goes live over the socket and converges — catch-up from the
-dehydrated cursor delivers whatever changed while the HTML was in flight.
-Stale-while-revalidate, never a flash of empty.
+dehydrates it into the router payload and hydrates in the browser for an instant
+first paint. The browser then takes its own snapshot over the socket, which
+replaces the rendered rows in one step. The list is never empty in between.
 
 Built on the **released** TanStack DB SSR API and the official
 [`@tanstack/react-router-with-db`](https://www.npmjs.com/package/@tanstack/react-router-with-db)
@@ -39,12 +38,11 @@ Open the printed URL (default http://localhost:5173).
 
 The baseline SSR round trip. The route loader materializes the collection on
 the request's DbClient and calls `preload()` — one snapshot read from the DO
-via `readSyncSnapshot`. `routerWithDbClient` dehydrates the normalized rows
-**plus the resume cursor** (our opaque `syncMeta`) into the router payload and
-hydrates the browser client from it. Rows are in the raw HTML; the status line
-flips `ssr → hydrated` on mount and `catching up → live` once the WebSocket
-resumes from the dehydrated cursor and converges — updates *and* deletes made
-while the HTML was in flight are applied. Adds and toggles are optimistic.
+via `readSyncSnapshot`. `routerWithDbClient` dehydrates the rows into the router
+payload and hydrates the browser client from it. Rows are in the raw HTML. The
+status line flips from `ssr` to `hydrated` on mount. The browser's own snapshot
+then brings the updates and deletes that were made while the HTML was on its way.
+Adds and toggles are optimistic.
 Open a second tab to watch them sync.
 
 ### `/live-suspense-query` — Suspense streaming + `useLiveSuspenseQuery`
