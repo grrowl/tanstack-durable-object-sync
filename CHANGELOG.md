@@ -111,6 +111,10 @@ Before 1.0, the public API changed between 0.x releases.
 - **A write made while offline waits for the connection.** It used to fail with the next failed
   dial, about a second later. Now it is sent as soon as there is a connection, and fails only
   at its time limit.
+- **A write is never sent after its time limit.** After a suspended tab or a busy main thread, a
+  write that was already over its limit could be sent, or sent again. If its receipt had
+  expired by then, a "clear the room" ran twice. Now it fails: with `ConnectionLostError` if
+  it was sent before, else with a plain `Error` that says it was never sent.
 - **The client reconnects at once when the browser comes back online**, also in the middle of a
   long backoff.
 - **A first load waits out a short outage.** A failed first dial used to fail the collection
