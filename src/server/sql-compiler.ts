@@ -163,14 +163,17 @@ interface Compiled {
  *  The evaluator compares a Date by its time value (`normalizeValue`),
  *  so a Date travels as that number. A value that can equal nothing a
  *  stored row holds is dropped: null and undefined never match, SQLite stores
- *  NaN (and so an invalid Date) as NULL, a row holds no boolean, bigint, object
- *  or array, and its BLOBs hydrate as ArrayBuffer, which the evaluator never
- *  equates with a Uint8Array. */
+ *  NaN (and so an invalid Date) as NULL, and a row holds no boolean, bigint, object
+ *  or array. Bytes are refused: the client equates them with a stored BLOB, and the
+ *  evaluator here, which reads a BLOB as an ArrayBuffer, does not. */
 function compileIn(col: string, list: Array<unknown>, params: Array<unknown>): Compiled {
   const texts: Array<string> = []
   const ints: Array<number> = []
   const others: Array<number> = []
   for (const item of list) {
+    if (item instanceof ArrayBuffer || ArrayBuffer.isView(item)) {
+      throw new UnsupportedPredicateError("'in' with bytes in its list is not supported for server-side filtering")
+    }
     const v = item instanceof Date ? item.getTime() : item
     if (typeof v === "string") texts.push(v)
     else if (Number.isSafeInteger(v)) ints.push(v as number)

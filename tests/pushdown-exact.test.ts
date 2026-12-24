@@ -279,6 +279,48 @@ describe("a comparison value SQLite reads in another way is left to the client",
   }
 })
 
+describe("an `in` list with a bytes member is left to the client", () => {
+  // The client holds a stored BLOB as a Uint8Array and equates it with an equal one.
+  // The server's own evaluator sees an ArrayBuffer and never does.
+  const bytes = (n: number) => new Uint8Array([n])
+  const stored = { one: bytes(1), two: bytes(2), text: "a", number: 5, null: null }
+  const DDL = "CREATE TABLE messages (id TEXT PRIMARY KEY, body)"
+  const CASES: Record<string, { where: (m: any) => any; ids: Array<string>; sent: string | undefined }> = {
+    "bytes alone": { where: (m) => inArray(m.body, [bytes(1)]), ids: ["one"], sent: undefined },
+    "bytes and ordinary keys": { where: (m) => inArray(m.body, ["a", bytes(1), 5]), ids: ["number", "one", "text"], sent: undefined },
+    "not in": { where: (m) => not(inArray(m.body, ["a", bytes(1)])), ids: ["number", "two"], sent: undefined },
+    "inside an or": { where: (m) => or(eq(m.id, "two"), inArray(m.body, [bytes(1)])), ids: ["one", "two"], sent: undefined },
+    "beside a readable part": { where: (m) => and(gt(m.id, "o"), inArray(m.body, [bytes(1), 5])), ids: ["one"], sent: "gt" },
+    "control: no bytes": { where: (m) => inArray(m.body, ["a", 5]), ids: ["number", "text"], sent: "in" },
+  }
+  const seedBytes = (): Promise<string> => seed(env.SYNC_DO, Object.entries(stored).map(([id, body]) => ({ id, body })) as unknown as Array<Row>, DDL)
+
+  for (const [name, { where, ids, sent }] of Object.entries(CASES)) {
+    it(`on-demand and eager show the same rows: ${name}`, async () => {
+      const room = await seedBytes()
+      const wire: Wire = []
+      for (const syncMode of ["eager", "on-demand"] as const) {
+        const t = transportFor(`/sync/${room}`, syncMode === "eager" ? [] : wire)
+        const m = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, syncMode }))
+        if (syncMode === "eager") await m.preload()
+        const lq = createLiveQueryCollection((q) => q.from({ m }).where(({ m }) => where(m)))
+        await lq.preload()
+        expect(lq.toArray.map((r: any) => r.id).sort(), syncMode).toEqual(ids)
+        t.close()
+      }
+      expect(wire.filter((f) => f.t === "sub").map((f) => (f.where as { name?: string } | undefined)?.name)).toEqual([sent])
+    })
+  }
+
+  it("an eager collection with one in its where is refused", async () => {
+    const t = transportFor(`/sync/${await seedBytes()}`)
+    const where = fn("in", ref("body"), val(["a", bytes(1)]))
+    const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where }))
+    await expect(c.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
+    t.close()
+  })
+})
+
 describe("a column with its own collation is compared as the client compares it", () => {
   const rows = rowsOf(["hello", "HELLO", "b", "B", "a "])
   const COLLATIONS = ["NOCASE", "RTRIM"]

@@ -68,8 +68,9 @@ Before 1.0, the public API changed between 0.x releases.
   `onReset` is optional. A handler that throws ends its subscription. `subscribe()` returns
   nothing, and `Transport` no longer has `connect()`.
 - **An eager collection's `where` is refused if the server would match other rows than the
-  client.** This is new for a `like` pattern with a `_`, and for a comparison with a `Date`, a
-  boolean, `NaN` or bytes. Compare with a string or a number instead.
+  client.** This is new for a `like` pattern with a `_`, for a comparison with a `Date`, a
+  boolean, `NaN` or bytes, and for an `in` list with bytes. Compare with a string or a number
+  instead.
 - **`like` on a host with its own base class needs `configure({ caseSensitiveLike: true })`.**
   Without it a query that uses `like` is refused, because SQLite ignores case there.
 - **An index with its own collation no longer serves a synced query.** Every column is
@@ -164,6 +165,7 @@ Before 1.0, the public API changed between 0.x releases.
   - `like` matched numbers and bytes as if they were text;
   - `eq` found the text `"1.0"` for the number 1, and the number 1 for the text `"1"`;
   - a `Date`, a boolean or `NaN` to compare with became another value;
+  - bytes in an `in` list matched nothing;
   - a column with `COLLATE NOCASE` or `RTRIM` was compared and sorted by that collation;
   - `like` ignored case on a host with its own base class.
 - **A reconnect after the change log was emptied by its age limit** no longer loads everything
