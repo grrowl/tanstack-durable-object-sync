@@ -64,6 +64,19 @@ On join the client loads about one page, even when the table holds thousands of
 rows, plus any rows tied at the page boundary. Scrolling loads older pages. See
 `examples/board` for the full app.
 
+The range index above is in the browser. Give the table in the Durable Object its own
+index on the order column, with the primary key last, or each page scans the whole
+table:
+
+```sql
+CREATE INDEX IF NOT EXISTS tasks_by_time ON tasks (updated_at, id);
+```
+
+A window over a text column needs `stringSort: "lexical"` to page. Use that only for text
+from a known set, such as codes or ids. The server and JavaScript can order freely typed
+text differently, and the window can then be wrong with no error. The README's note on
+text ordering says when.
+
 ## How it works
 
 Each subset request loads exactly the rows it asks for. Queries with identical
