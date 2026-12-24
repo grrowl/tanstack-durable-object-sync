@@ -1,4 +1,4 @@
-import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, ilike, like } from "@tanstack/db"
+import { and, BTreeIndex, createCollection, createLiveQueryCollection, eq, gt, like, upper } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -311,7 +311,7 @@ describe("a refused subscription stays contained", () => {
     const ok = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => gt(m.body, "02")))
     await ok.preload()
     await waitFor(() => ok.size === 3)
-    const bad = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => ilike(m.body, "%0%")))
+    const bad = createLiveQueryCollection((q) => q.from({ m: messages }).where(({ m }) => eq(upper(m.body), "01")))
     await expect(bad.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
     await sleep(300)
     expect(frames.length).toBeLessThanOrEqual(3)

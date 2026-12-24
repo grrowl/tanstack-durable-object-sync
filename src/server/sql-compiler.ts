@@ -19,7 +19,7 @@
 // Text is compared and sorted as BINARY whatever collation the column declares,
 // because the evaluator knows no other.
 
-import { columnRefProblem, IDENT, isUnderscoreLike } from "../wire/column-ref.ts"
+import { columnRefProblem, IDENT, isClientOnlyLike } from "../wire/column-ref.ts"
 
 export class UnsupportedPredicateError extends Error {
   constructor(message: string) {
@@ -241,13 +241,16 @@ function compileExpr(node: unknown, params: Array<unknown>, names: Set<string>):
       if (utf8Bytes(lit.value) > MAX_LIKE_PATTERN_BYTES) {
         throw new UnsupportedPredicateError(`'like' pattern is over ${MAX_LIKE_PATTERN_BYTES} bytes`)
       }
-      if (isUnderscoreLike(node)) {
+      if (isClientOnlyLike(node)) {
         throw new UnsupportedPredicateError("'like' with the '_' wildcard is not supported for server-side filtering")
       }
+      // SQLite reads a number or bytes as text here; the evaluator gives false for
+      // them. NULL stays unknown, as in `compileIn`, whose height this has too.
+      const col = column(args[0], names)
+      return { sql: `(${col} LIKE ${literal(lit, params)} AND typeof(${col}) IN ('text', 'null'))`, height: 4 }
     }
-    // LIKE takes no collation; every other comparison takes the column's own unless told.
-    const col = name === "like" ? column(args[0], names) : `${column(args[0], names)} COLLATE BINARY`
-    return { sql: `${col} ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
+    // BINARY, or the comparison takes the collation the column declares.
+    return { sql: `${column(args[0], names)} COLLATE BINARY ${COMPARATORS[name]} ${literal(args[1], params)}`, height: 2 }
   }
   if (name === "and" || name === "or") {
     if (args.length === 0) throw new UnsupportedPredicateError(`'${name}' expects at least one argument`)

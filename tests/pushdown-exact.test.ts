@@ -1,4 +1,4 @@
-import { and, createCollection, createLiveQueryCollection, eq, gt, ilike, inArray, like, localOnlyCollectionOptions, lt, not, or } from "@tanstack/db"
+import { and, compileSingleRowExpression, createCollection, createLiveQueryCollection, eq, gt, ilike, inArray, like, localOnlyCollectionOptions, lt, not, or } from "@tanstack/db"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { doCollectionOptions } from "../src/client/do-collection.ts"
@@ -7,9 +7,10 @@ import { createFrameCodec } from "../src/wire/frame-codec.ts"
 import { testSchema, type TestApi } from "./test-worker.ts"
 
 // WHY (docs/contract.md line 20): the server filters and sorts only what it reads
-// exactly as the client does. Three places where SQLite's text matching is not
+// exactly as the client does. Places where SQLite's text matching is not
 // @tanstack/db's: `_` in a LIKE pattern (a code point there, a UTF-16 unit here),
-// a column with its own collation, and a host that left LIKE case-insensitive.
+// `ilike` (no such operator there), a LIKE on a value that is not text, a column
+// with its own collation, and a host that left LIKE case-insensitive.
 // A row the server sends and the client would not match shows, then goes at its
 // next unrelated change.
 
@@ -61,14 +62,14 @@ async function expected(rows: Array<Row>, build: (m: any) => (q: any) => any): P
   return lq.toArray.map((r: any) => r.id)
 }
 
-describe("a `_` in a like pattern is never matched by the server", () => {
+describe("`ilike`, and a `_` in a like pattern, are never matched by the server", () => {
   // "😀" is one character to SQLite and two to JavaScript.
   const rows = rowsOf(["a", "😀", "ab", "B", "é"])
 
-  for (const name of ["like", "ilike"]) {
-    it(`eager ${name}(body, "_") is refused`, async () => {
+  for (const [name, pattern] of [["like", "_"], ["ilike", "_"], ["ilike", "b%"]] as const) {
+    it(`eager ${name}(body, "${pattern}") is refused`, async () => {
       const t = transportFor(`/sync/${await seed(env.SYNC_DO, rows)}`)
-      const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where: fn(name, ref("body"), val("_")) }))
+      const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where: fn(name, ref("body"), val(pattern)) }))
       await expect(c.preload()).rejects.toThrow(/UNSUPPORTED_QUERY/)
       t.close()
     })
@@ -78,6 +79,8 @@ describe("a `_` in a like pattern is never matched by the server", () => {
   const CASES: Record<string, { where: (m: any) => any; sent: string | undefined }> = {
     'like "_"': { where: (m) => like(m.body, "_"), sent: undefined },
     'ilike "_"': { where: (m) => ilike(m.body, "_"), sent: undefined },
+    "ilike with no underscore": { where: (m) => ilike(m.body, "b%"), sent: undefined },
+    "and with an ilike": { where: (m) => and(gt(m.body, "a"), ilike(m.body, "A%")), sent: "gt" },
     'not like "_"': { where: (m) => not(like(m.body, "_")), sent: undefined },
     "or of a readable part": { where: (m) => or(eq(m.body, "ab"), like(m.body, "_")), sent: undefined },
     "and of a readable part": { where: (m) => and(gt(m.body, "a"), like(m.body, "_")), sent: "gt" },
@@ -92,6 +95,31 @@ describe("a `_` in a like pattern is never matched by the server", () => {
       await lq.preload()
       expect(lq.toArray.map((r: any) => r.id)).toEqual(await expected(rows, build))
       expect(wire.filter((f) => f.t === "sub").map((f) => (f.where as { name?: string } | undefined)?.name)).toEqual([sent])
+      t.close()
+    })
+  }
+})
+
+describe("`like` matches text only", () => {
+  // The evaluator gives false for a value that is not text, and unknown for NULL.
+  const stored = [["int", 123], ["real", 12.5], ["text", "123"], ["blob", new TextEncoder().encode("123").buffer], ["null", null]] as const
+  const CASES: Array<[string, unknown, Array<string>]> = [
+    ["like", fn("like", ref("body"), val("12%")), ["text"]],
+    ["not like", fn("not", fn("like", ref("body"), val("12%"))), ["blob", "int", "real"]],
+  ]
+  for (const [name, where, ids] of CASES) {
+    it(name, async () => {
+      const room = await seed(env.SYNC_DO, [], "CREATE TABLE messages (id TEXT PRIMARY KEY, body)")
+      await runInDurableObject(env.SYNC_DO.get(env.SYNC_DO.idFromName(room)), (_i, s) => {
+        for (const [id, body] of stored) s.storage.sql.exec("INSERT INTO messages(id, body) VALUES (?, ?)", id, body)
+      })
+      const matches = compileSingleRowExpression(where as never) as (row: unknown) => boolean | null
+      expect(stored.filter(([, body]) => matches({ body }) === true).map(([id]) => id).sort()).toEqual(ids)
+
+      const t = transportFor(`/sync/${room}`)
+      const c = createCollection(doCollectionOptions({ transport: t, table: "messages", getKey: (r) => r.id, where }))
+      await c.preload()
+      expect([...c.keys()].sort()).toEqual(ids)
       t.close()
     })
   }

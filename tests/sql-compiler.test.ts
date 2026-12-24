@@ -15,7 +15,7 @@ describe("IR -> SQL compiler (M6)", () => {
   it("compiles comparison operators with bound params", () => {
     expect(compileWhere(fn("eq", ref("body"), val("x")))).toEqual({ sql: `"body" COLLATE BINARY = ?`, params: ["x"] })
     expect(compileWhere(fn("gte", ref("n"), val(5)))).toEqual({ sql: `"n" COLLATE BINARY >= ?`, params: [5] })
-    expect(compileWhere(fn("like", ref("body"), val("h%")))).toEqual({ sql: `"body" LIKE ?`, params: ["h%"] })
+    expect(compileWhere(fn("like", ref("body"), val("h%")))).toEqual({ sql: `("body" LIKE ? AND typeof("body") IN ('text', 'null'))`, params: ["h%"] })
   })
 
   it("rejects a non-string `like` pattern (SQL would coerce, @tanstack/db would not — ADR-0013)", () => {

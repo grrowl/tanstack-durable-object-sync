@@ -1,5 +1,5 @@
 // The one shape of a column reference the server reads (ADR-0013 amendment
-// 2026-11-17, column references), and the one `like` pattern it does not. Shared
+// 2026-11-17, column references), and the pattern matches it does not. Shared
 // by the compiler, which refuses the rest, and the on-demand adapter, which does
 // not send what the server would refuse (ADR-0023 amendment 2026-11-17).
 
@@ -30,12 +30,15 @@ export function columnRefProblem(node: unknown): string | null {
   return null
 }
 
-/** True for a `like` or `ilike` whose pattern holds the `_` wildcard. SQLite
- *  matches it with one code point and @tanstack/db with one UTF-16 unit, so they
+/** True for a pattern match only the client can do: every `ilike`, which SQLite
+ *  does not have, and a `like` whose pattern holds the `_` wildcard. SQLite
+ *  matches that with one code point and @tanstack/db with one UTF-16 unit, so they
  *  disagree on a character such as an emoji. Neither has an escape for it. */
-export function isUnderscoreLike(node: unknown): boolean {
+export function isClientOnlyLike(node: unknown): boolean {
   const f = node as { type?: unknown; name?: unknown; args?: unknown } | null
-  if (f?.type !== "func" || (f.name !== "like" && f.name !== "ilike") || !Array.isArray(f.args)) return false
+  if (f?.type !== "func") return false
+  if (f.name === "ilike") return true
+  if (f.name !== "like" || !Array.isArray(f.args)) return false
   const pattern = (f.args[1] as { value?: unknown } | null | undefined)?.value
   return typeof pattern === "string" && pattern.includes("_")
 }

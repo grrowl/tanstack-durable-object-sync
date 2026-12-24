@@ -25,7 +25,7 @@ import {
   type CollectionConfig,
 } from "@tanstack/db"
 import { encode as codecEncode } from "../wire/codec.ts"
-import { columnRefProblem, isUnderscoreLike } from "../wire/column-ref.ts"
+import { columnRefProblem, isClientOnlyLike } from "../wire/column-ref.ts"
 import type { MutOp, RowOp } from "../wire/frames.ts"
 import type { RowChange, SubHandler, Transport } from "./transport.ts"
 
@@ -104,10 +104,11 @@ function conjuncts(e: unknown): Array<unknown> {
 }
 
 /** True when `node` holds something the server does not read as the client does:
- *  a column ref it cannot read (`columnRefProblem`), or a `_` in a `like`. */
+ *  a column ref it cannot read (`columnRefProblem`), or a match only the client
+ *  can do (`isClientOnlyLike`). */
 function holdsUnreadable(node: unknown): boolean {
   if (typeof node !== "object" || node === null) return false
-  if (isUnderscoreLike(node)) return true
+  if (isClientOnlyLike(node)) return true
   const n = node as { type?: unknown; args?: unknown }
   if (n.type === "ref") return columnRefProblem(node) !== null
   return n.type === "func" && Array.isArray(n.args) && n.args.some(holdsUnreadable)
